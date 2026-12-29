@@ -1,0 +1,747 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+
+	"wordbox/internal/sched"
+)
+
+// AddDays 在 YYYY-MM-DD 上加减天数。
+func AddDays(date string, n int) string {
+	t, err := time.ParseInLocation(sched.DateLayout, date, time.Local)
+	if err != nil {
+		return date
+	}
+	return t.AddDate(0, 0, n).Format(sched.DateLayout)
+}
+
+func dayOf(ts string) string {
+	if len(ts) >= 10 {
+		return ts[:10]
+	}
+	return ts
+}
+
+// SessionItem 学习队列中的一项。
+type SessionItem struct {
+	Item
+	Kind    string        `json:"kind"` // review | new
+	Preview sched.Preview `json:"preview"`
+}
+
+// Session 今日学习队列（先复习、后新词，与默默背单词一致）。
+type Session struct {
+	Today   string        `json:"today"`
+	Reviews int           `json:"reviews"`
+	New     int           `json:"new"`
+	Items   []SessionItem `json:"items"`
+}
+
+// reviewedToday 返回今天学过的词条 ID 集合（同一词条多次评价只算一次）。
+func (s *Store) reviewedToday(today string) (map[int64]bool, int, error) {
+	rows, err := s.db.Query(`SELECT item_id, COUNT(*), MAX(status_before='new') FROM review_log
+		WHERE substr(reviewed_at,1,10)=? GROUP BY item_id`, today)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	ids := map[int64]bool{}
+	newLearned := 0
+	for rows.Next() {
+		var id int64
+		var n int
+		var wasNew bool
+		if err := rows.Scan(&id, &n, &wasNew); err != nil {
+			return nil, 0, err
+		}
+		ids[id] = true
+		if wasNew {
+			newLearned++
+		}
+	}
+	return ids, newLearned, rows.Err()
+}
+
+// Session 生成今日队列：先到期复习，后新词。
+// 每日总量上限 = 复习 + 新学；今天已学过且不再到期的词条占用额度，到期复习优先。
+func (s *Store) Session(st Settings, today string) (*Session, error) {
+	cfg := st.Sched
+	now := s.now()
+	sess := &Session{Today: today, Items: []SessionItem{}}
+
+	reviewed, newLearned, err := s.reviewedToday(today)
+	if err != nil {
+		return nil, err
+	}
+
+	reviews, err := s.queryItems(`WHERE i.status='learning' AND i.due<>'' AND i.due<=? ORDER BY i.due ASC, i.id ASC`, today)
+	if err != nil {
+		return nil, err
+	}
+
+	budget := -1 // -1 = 不限
+	if st.DailyTotal > 0 {
+		charged := len(reviewed)
+		for i := range reviews {
+			if reviewed[reviews[i].ID] {
+				charged-- // 今天答错、仍需再练的词条不重复占额度
+			}
+		}
+		budget = max(0, st.DailyTotal-charged)
+	}
+	if st.DailyReview > 0 && len(reviews) > st.DailyReview {
+		reviews = reviews[:st.DailyReview]
+	}
+	if budget >= 0 && len(reviews) > budget {
+		reviews = reviews[:budget]
+	}
+	sess.Reviews = len(reviews)
+	for i := range reviews {
+		it := reviews[i]
+		sess.Items = append(sess.Items, SessionItem{Item: it, Kind: "review", Preview: cfg.Preview(it.State(), now)})
+	}
+	if budget >= 0 {
+		budget -= len(reviews)
+	}
+
+	n := st.DailyNew - newLearned
+	if budget >= 0 && n > budget {
+		n = budget
+	}
+	if n > 0 {
+		fresh, err := s.queryItems(`WHERE i.status='new' ORDER BY i.created_at ASC, i.id ASC LIMIT ?`, n)
+		if err != nil {
+			return nil, err
+		}
+		sess.New = len(fresh)
+		for i := range fresh {
+			it := fresh[i]
+			sess.Items = append(sess.Items, SessionItem{Item: it, Kind: "new", Preview: cfg.Preview(it.State(), now)})
+		}
+	}
+	return sess, nil
+}
+
+// ReviewLog 一条复习记录。
+type ReviewLog struct {
+	ID         int64       `json:"id"`
+	ItemID     int64       `json:"item_id"`
+	Grade      sched.Grade `json:"grade"`
+	Before     sched.State `json:"before"`
+	After      sched.State `json:"after"`
+	DueBefore  string      `json:"due_before"`
+	DueAfter   string      `json:"due_after"`
+	ReviewedAt string      `json:"reviewed_at"`
+}
+
+const logCols = `id, item_id, grade,
+	ease_before, interval_before, reps_before, lapses_before, status_before, due_before,
+	ease_after, interval_after, reps_after, lapses_after, status_after, due_after, reviewed_at`
+
+func scanLog(row interface{ Scan(dest ...any) error }) (*ReviewLog, error) {
+	var l ReviewLog
+	var grade, sb, sa string
+	err := row.Scan(&l.ID, &l.ItemID, &grade,
+		&l.Before.Ease, &l.Before.Interval, &l.Before.Repetitions, &l.Before.Lapses, &sb, &l.DueBefore,
+		&l.After.Ease, &l.After.Interval, &l.After.Repetitions, &l.After.Lapses, &sa, &l.DueAfter, &l.ReviewedAt)
+	if err != nil {
+		return nil, err
+	}
+	l.Grade = sched.Grade(grade)
+	l.Before.Status, l.After.Status = sched.Status(sb), sched.Status(sa)
+	return &l, nil
+}
+
+// Review 记录一次评价并更新排程，返回更新后的词条与日志 ID。
+func (s *Store) Review(id int64, g sched.Grade, cfg sched.Config, now time.Time) (*Item, int64, error) {
+	if !sched.ValidGrade(g) {
+		return nil, 0, fmt.Errorf("%w: 未知评价 %q", ErrInvalid, g)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+	items, err := queryItems(tx, `WHERE i.id=?`, id)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(items) == 0 {
+		return nil, 0, ErrNotFound
+	}
+	it := items[0]
+	before := it.State()
+	after := cfg.Apply(before, g, now)
+	due := cfg.Due(after, now)
+	ts := now.Format(time.RFC3339)
+	if _, err := tx.Exec(`UPDATE items SET status=?, ease=?, interval=?, repetitions=?, lapses=?, due=?, last_reviewed=?,
+		review_count=review_count+1, updated_at=? WHERE id=?`,
+		string(after.Status), after.Ease, after.Interval, after.Repetitions, after.Lapses, due, ts, ts, id); err != nil {
+		return nil, 0, err
+	}
+	r, err := tx.Exec(`INSERT INTO review_log(`+strings.TrimPrefix(logCols, "id, ")+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id, string(g), before.Ease, before.Interval, before.Repetitions, before.Lapses, string(before.Status), it.Due,
+		after.Ease, after.Interval, after.Repetitions, after.Lapses, string(after.Status), due, ts)
+	if err != nil {
+		return nil, 0, err
+	}
+	logID, _ := r.LastInsertId()
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	updated, err := s.GetItem(id)
+	if err != nil {
+		return nil, 0, err
+	}
+	return updated, logID, nil
+}
+
+// Undo 撤销一次复习；logID 为 0 时撤销最近一次。
+func (s *Store) Undo(logID int64) (*Item, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if logID == 0 {
+		if err := tx.QueryRow(`SELECT MAX(id) FROM review_log`).Scan(&logID); err != nil {
+			return nil, err
+		}
+	}
+	var l *ReviewLog
+	if row := tx.QueryRow(`SELECT `+logCols+` FROM review_log WHERE id=?`, logID); row != nil {
+		l, err = scanLog(row)
+	}
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	var prev string
+	_ = tx.QueryRow(`SELECT MAX(reviewed_at) FROM review_log WHERE item_id=? AND id<?`, l.ItemID, logID).Scan(&prev)
+	if _, err := tx.Exec(`UPDATE items SET status=?, ease=?, interval=?, repetitions=?, lapses=?, due=?, last_reviewed=?,
+		review_count=MAX(review_count-1, 0), updated_at=? WHERE id=?`,
+		string(l.Before.Status), l.Before.Ease, l.Before.Interval, l.Before.Repetitions, l.Before.Lapses, l.DueBefore, prev,
+		s.now().Format(time.RFC3339), l.ItemID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM review_log WHERE id=?`, logID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetItem(l.ItemID)
+}
+
+// Logs 词条的复习历史（新的在前）。
+func (s *Store) Logs(itemID int64, limit int) ([]ReviewLog, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.Query(`SELECT `+logCols+` FROM review_log WHERE item_id=? ORDER BY id DESC LIMIT ?`, itemID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ReviewLog{}
+	for rows.Next() {
+		l, err := scanLog(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *l)
+	}
+	return out, rows.Err()
+}
+
+// DayCount 某天的数量。
+type DayCount struct {
+	Date  string `json:"date"`
+	Count int    `json:"count"`
+}
+
+// DayGrades 某天三档评价的数量。
+type DayGrades struct {
+	Date    string `json:"date"`
+	Know    int    `json:"know"`
+	Fuzzy   int    `json:"fuzzy"`
+	Unknown int    `json:"unknown"`
+}
+
+// Dashboard 首页需要的数据。
+type Dashboard struct {
+	Today           string     `json:"today"`
+	Total           int        `json:"total"`
+	New             int        `json:"new"`
+	Learning        int        `json:"learning"`
+	Mastered        int        `json:"mastered"`
+	DueToday        int        `json:"due_today"`
+	DailyTotal      int        `json:"daily_total"`    // 0 = 不限
+	LeftToday       int        `json:"left_today"`     // 剩余额度；不限时为 -1
+	DistinctToday   int        `json:"distinct_today"` // 今天学过的词条数（去重）
+	NewToday        int        `json:"new_today"`
+	NewLearnedToday int        `json:"new_learned_today"`
+	DoneToday       int        `json:"done_today"`
+	CorrectToday    int        `json:"correct_today"`
+	Retention7      float64    `json:"retention_7"`
+	Streak          int        `json:"streak"`
+	ReviewedToday   bool       `json:"reviewed_today"`
+	Queue           int        `json:"queue"`
+	Forecast        []DayCount `json:"forecast"`
+	Daily           []DayCount `json:"daily"`
+}
+
+func (s *Store) count(dst *int, q string, args ...any) error {
+	return s.db.QueryRow(q, args...).Scan(dst)
+}
+
+func streak(m map[string]int, today string) int {
+	n := 0
+	day := today
+	if m[day] == 0 {
+		day = AddDays(day, -1)
+	}
+	for m[day] > 0 {
+		n++
+		day = AddDays(day, -1)
+	}
+	return n
+}
+
+// Dashboard 汇总首页数据。
+func (s *Store) Dashboard(st Settings, today string) (*Dashboard, error) {
+	d := &Dashboard{Today: today, DailyTotal: st.DailyTotal, LeftToday: -1, Forecast: []DayCount{}, Daily: []DayCount{}}
+	q := func(dst *int, query string, args ...any) bool {
+		return s.count(dst, query, args...) == nil
+	}
+	if !q(&d.Total, `SELECT COUNT(*) FROM items`) ||
+		!q(&d.New, `SELECT COUNT(*) FROM items WHERE status='new'`) ||
+		!q(&d.Learning, `SELECT COUNT(*) FROM items WHERE status='learning'`) ||
+		!q(&d.Mastered, `SELECT COUNT(*) FROM items WHERE status='mastered'`) ||
+		!q(&d.DueToday, `SELECT COUNT(*) FROM items WHERE status='learning' AND due<>'' AND due<=?`, today) ||
+		!q(&d.NewLearnedToday, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)=? AND status_before='new'`, today) ||
+		!q(&d.DoneToday, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)=?`, today) ||
+		!q(&d.CorrectToday, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)=? AND grade IN ('know','fuzzy')`, today) {
+		return nil, fmt.Errorf("dashboard: 查询失败")
+	}
+	d.NewToday = max(0, st.DailyNew-d.NewLearnedToday)
+	reviewed, _, err := s.reviewedToday(today)
+	if err != nil {
+		return nil, err
+	}
+	d.DistinctToday = len(reviewed)
+	if st.DailyTotal > 0 {
+		due, err := s.queryItems(`WHERE i.status='learning' AND i.due<>'' AND i.due<=?`, today)
+		if err != nil {
+			return nil, err
+		}
+		charged := len(reviewed)
+		for i := range due {
+			if reviewed[due[i].ID] {
+				charged--
+			}
+		}
+		if st.DailyReview > 0 && len(due) > st.DailyReview {
+			due = due[:st.DailyReview]
+		}
+		// 剩余额度 = 总量 - 已学过的 - 还要复习的
+		d.LeftToday = max(0, st.DailyTotal-charged-len(due))
+	}
+	var t7, c7 int
+	if !q(&t7, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)>=?`, AddDays(today, -6)) ||
+		!q(&c7, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)>=? AND grade IN ('know','fuzzy')`, AddDays(today, -6)) {
+		return nil, fmt.Errorf("dashboard: 查询失败")
+	}
+	if t7 > 0 {
+		d.Retention7 = float64(c7) / float64(t7)
+	}
+
+	rows, err := s.db.Query(`SELECT substr(reviewed_at,1,10) d, COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)>=? GROUP BY d`, AddDays(today, -90))
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]int{}
+	for rows.Next() {
+		var k string
+		var n int
+		if err := rows.Scan(&k, &n); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		m[k] = n
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := 83; i >= 0; i-- { // 最近 12 周
+		day := AddDays(today, -i)
+		d.Daily = append(d.Daily, DayCount{day, m[day]})
+	}
+	d.Streak = streak(m, today)
+	d.ReviewedToday = m[today] > 0
+
+	rows, err = s.db.Query(`SELECT due, COUNT(*) FROM items WHERE status='learning' AND due<>'' AND due>=? AND due<? GROUP BY due`, today, AddDays(today, 30))
+	if err != nil {
+		return nil, err
+	}
+	fm := map[string]int{}
+	for rows.Next() {
+		var k string
+		var n int
+		if err := rows.Scan(&k, &n); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		fm[k] = n
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := 0; i < 30; i++ {
+		day := AddDays(today, i)
+		d.Forecast = append(d.Forecast, DayCount{day, fm[day]})
+	}
+
+	sess, err := s.Session(st, today)
+	if err != nil {
+		return nil, err
+	}
+	d.Queue = len(sess.Items)
+	return d, nil
+}
+
+// Stats 统计页数据。
+type Stats struct {
+	Dashboard         *Dashboard     `json:"dashboard"`
+	ByType            map[string]int `json:"by_type"`
+	ByStatus          map[string]int `json:"by_status"`
+	ByLanguage        map[string]int `json:"by_language"`
+	Mature            int            `json:"mature"` // 间隔 ≥ 21 天
+	Young             int            `json:"young"`
+	AvgEase           float64        `json:"avg_ease"`
+	TotalReviews      int            `json:"total_reviews"`
+	Retention30       float64        `json:"retention_30"`
+	Grades30          map[string]int `json:"grades_30"`
+	DailyGrades       []DayGrades    `json:"daily_grades"`
+	EaseHistogram     []int          `json:"ease_histogram"`     // <1.6, <2.0, <2.4, <2.8, ≥2.8
+	IntervalHistogram []int          `json:"interval_histogram"` // 1-7, 8-30, 31-90, 91-365, >365
+	TopLapses         []Item         `json:"top_lapses"`
+}
+
+func groupBy(db *sql.DB, q string, args ...any) (map[string]int, error) {
+	rows, err := db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	m := map[string]int{}
+	for rows.Next() {
+		var k string
+		var n int
+		if err := rows.Scan(&k, &n); err != nil {
+			return nil, err
+		}
+		m[k] = n
+	}
+	return m, rows.Err()
+}
+
+// Stats 汇总统计页数据。
+func (s *Store) Stats(st Settings, today string) (*Stats, error) {
+	d, err := s.Dashboard(st, today)
+	if err != nil {
+		return nil, err
+	}
+	out := &Stats{Dashboard: d, Grades30: map[string]int{}, EaseHistogram: make([]int, 5), IntervalHistogram: make([]int, 5)}
+	if out.ByType, err = groupBy(s.db, `SELECT type, COUNT(*) FROM items GROUP BY type`); err != nil {
+		return nil, err
+	}
+	if out.ByStatus, err = groupBy(s.db, `SELECT status, COUNT(*) FROM items GROUP BY status`); err != nil {
+		return nil, err
+	}
+	if out.ByLanguage, err = groupBy(s.db, `SELECT language, COUNT(*) FROM items GROUP BY language`); err != nil {
+		return nil, err
+	}
+	if out.Grades30, err = groupBy(s.db, `SELECT grade, COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)>=? GROUP BY grade`, AddDays(today, -29)); err != nil {
+		return nil, err
+	}
+	if err := s.count(&out.Mature, `SELECT COUNT(*) FROM items WHERE status='learning' AND interval>=21`); err != nil {
+		return nil, err
+	}
+	if err := s.count(&out.Young, `SELECT COUNT(*) FROM items WHERE status='learning' AND interval<21`); err != nil {
+		return nil, err
+	}
+	var ae sql.NullFloat64
+	if err := s.db.QueryRow(`SELECT AVG(ease) FROM items WHERE status<>'new'`).Scan(&ae); err != nil {
+		return nil, err
+	}
+	out.AvgEase = ae.Float64
+	if err := s.count(&out.TotalReviews, `SELECT COUNT(*) FROM review_log`); err != nil {
+		return nil, err
+	}
+	var t30, c30 int
+	if err := s.count(&t30, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)>=?`, AddDays(today, -29)); err != nil {
+		return nil, err
+	}
+	if err := s.count(&c30, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)>=? AND grade IN ('know','fuzzy')`, AddDays(today, -29)); err != nil {
+		return nil, err
+	}
+	if t30 > 0 {
+		out.Retention30 = float64(c30) / float64(t30)
+	}
+	rows, err := s.db.Query(`SELECT substr(reviewed_at,1,10) d, grade, COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)>=? GROUP BY d, grade`, AddDays(today, -27))
+	if err != nil {
+		return nil, err
+	}
+	type key struct {
+		d, g string
+	}
+	gm := map[key]int{}
+	for rows.Next() {
+		var d, g string
+		var n int
+		if err := rows.Scan(&d, &g, &n); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		gm[key{d, g}] = n
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := 27; i >= 0; i-- {
+		day := AddDays(today, -i)
+		out.DailyGrades = append(out.DailyGrades, DayGrades{day, gm[key{day, "know"}], gm[key{day, "fuzzy"}], gm[key{day, "unknown"}]})
+	}
+	rows, err = s.db.Query(`SELECT ease, interval FROM items WHERE status<>'new'`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var e float64
+		var iv int
+		if err := rows.Scan(&e, &iv); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		switch {
+		case e < 1.6:
+			out.EaseHistogram[0]++
+		case e < 2.0:
+			out.EaseHistogram[1]++
+		case e < 2.4:
+			out.EaseHistogram[2]++
+		case e < 2.8:
+			out.EaseHistogram[3]++
+		default:
+			out.EaseHistogram[4]++
+		}
+		switch {
+		case iv <= 7:
+			out.IntervalHistogram[0]++
+		case iv <= 30:
+			out.IntervalHistogram[1]++
+		case iv <= 90:
+			out.IntervalHistogram[2]++
+		case iv <= 365:
+			out.IntervalHistogram[3]++
+		default:
+			out.IntervalHistogram[4]++
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if out.TopLapses, err = s.queryItems(`WHERE i.lapses>0 ORDER BY i.lapses DESC, i.id ASC LIMIT 8`); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// Export 完整导出结构。
+type Export struct {
+	Version    int         `json:"version"`
+	ExportedAt string      `json:"exported_at"`
+	Sentences  []Sentence  `json:"sentences"`
+	Items      []Item      `json:"items"`
+	Examples   []Example   `json:"examples"`
+	Logs       []ReviewLog `json:"review_logs"`
+}
+
+// Export 导出全部数据。
+func (s *Store) Export() (*Export, error) {
+	ex := &Export{Version: 1, ExportedAt: s.now().Format(time.RFC3339)}
+	var err error
+	if ex.Sentences, err = s.Sentences(1<<30, 0); err != nil {
+		return nil, err
+	}
+	if ex.Items, err = s.queryItems(`ORDER BY i.id`); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT e.id, e.item_id, e.sentence_id, s.text, s.translation, s.source FROM examples e JOIN sentences s ON s.id=e.sentence_id ORDER BY e.id`)
+	if err != nil {
+		return nil, err
+	}
+	ex.Examples = []Example{}
+	for rows.Next() {
+		var e Example
+		if err := rows.Scan(&e.ID, &e.ItemID, &e.SentenceID, &e.Text, &e.Translation, &e.Source); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ex.Examples = append(ex.Examples, e)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if ex.Logs, err = s.allLogs(); err != nil {
+		return nil, err
+	}
+	return ex, nil
+}
+
+func (s *Store) allLogs() ([]ReviewLog, error) {
+	rows, err := s.db.Query(`SELECT ` + logCols + ` FROM review_log ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ReviewLog{}
+	for rows.Next() {
+		l, err := scanLog(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *l)
+	}
+	return out, rows.Err()
+}
+
+// WriteCSV 以 CSV 格式导出词条。
+func (s *Store) WriteCSV(w io.Writer) error {
+	items, err := s.queryItems(`ORDER BY i.id`)
+	if err != nil {
+		return err
+	}
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{"id", "type", "expression", "meaning", "ipa", "note", "tags", "status", "ease", "interval", "repetitions", "lapses", "due", "example", "translation", "created_at"})
+	for _, it := range items {
+		ex, tr := "", ""
+		if it.Sentence != nil {
+			ex, tr = it.Sentence.Text, it.Sentence.Translation
+		}
+		_ = cw.Write([]string{
+			strconv.FormatInt(it.ID, 10), it.Type, it.Expression, it.Meaning, it.IPA, it.Note, it.Tags,
+			string(it.Status), strconv.FormatFloat(it.Ease, 'f', 2, 64), strconv.Itoa(it.Interval), strconv.Itoa(it.Repetitions), strconv.Itoa(it.Lapses), it.Due,
+			ex, tr, it.CreatedAt,
+		})
+	}
+	cw.Flush()
+	return cw.Error()
+}
+
+// Import 导入一份导出文件：按语言 + 表达式去重，新词条连同进度一起恢复，已有词条只补充例句。
+func (s *Store) Import(ex *Export, cfg sched.Config) (added, merged int, err error) {
+	if ex == nil {
+		return 0, 0, fmt.Errorf("%w: 空数据", ErrInvalid)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+	now := s.now().Format(time.RFC3339)
+	sentMap := map[int64]int64{}
+	for _, sn := range ex.Sentences {
+		id, err := insertSentenceTx(tx, SentenceInput{Text: sn.Text, Translation: sn.Translation, Source: sn.Source}, now)
+		if err != nil {
+			return 0, 0, err
+		}
+		sentMap[sn.ID] = id
+	}
+	itemMap := map[int64]int64{}
+	fresh := map[int64]bool{}
+	for _, it := range ex.Items {
+		lang := it.Language
+		if lang == "" {
+			lang = "en"
+		}
+		norm := Normalize(it.Expression)
+		if norm == "" {
+			continue
+		}
+		existing, err := queryItems(tx, `WHERE i.language=? AND i.normalized=?`, lang, norm)
+		if err != nil {
+			return 0, 0, err
+		}
+		if len(existing) > 0 {
+			itemMap[it.ID] = existing[0].ID
+			merged++
+			continue
+		}
+		st := it.State()
+		if st.Status == "" {
+			st = cfg.NewState()
+		}
+		sid := int64(0)
+		if it.Sentence != nil {
+			sid = sentMap[it.Sentence.ID]
+		}
+		created, updated := it.CreatedAt, it.UpdatedAt
+		if created == "" {
+			created = now
+		}
+		if updated == "" {
+			updated = now
+		}
+		r, err := tx.Exec(`INSERT INTO items(language, type, expression, normalized, meaning, ipa, note, tags,
+			status, ease, interval, repetitions, lapses, due, last_reviewed, review_count, sentence_id, created_at, updated_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			lang, NormalizeType(it.Type), strings.TrimSpace(it.Expression), norm, it.Meaning, it.IPA, it.Note, it.Tags,
+			string(st.Status), st.Ease, st.Interval, st.Repetitions, st.Lapses, it.Due, it.LastReviewed, it.ReviewCount, nullableID(sid), created, updated)
+		if err != nil {
+			return 0, 0, err
+		}
+		id, _ := r.LastInsertId()
+		itemMap[it.ID] = id
+		fresh[it.ID] = true
+		added++
+	}
+	for _, e := range ex.Examples {
+		iid, ok1 := itemMap[e.ItemID]
+		sid, ok2 := sentMap[e.SentenceID]
+		if !ok1 || !ok2 {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO examples(item_id, sentence_id, created_at) VALUES (?,?,?)`, iid, sid, now); err != nil {
+			return 0, 0, err
+		}
+	}
+	for _, l := range ex.Logs {
+		iid, ok := itemMap[l.ItemID]
+		if !ok || !fresh[l.ItemID] {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT INTO review_log(`+strings.TrimPrefix(logCols, "id, ")+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			iid, string(l.Grade),
+			l.Before.Ease, l.Before.Interval, l.Before.Repetitions, l.Before.Lapses, string(l.Before.Status), l.DueBefore,
+			l.After.Ease, l.After.Interval, l.After.Repetitions, l.After.Lapses, string(l.After.Status), l.DueAfter, l.ReviewedAt); err != nil {
+			return 0, 0, err
+		}
+	}
+	return added, merged, tx.Commit()
+}

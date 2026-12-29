@@ -1,0 +1,382 @@
+package store
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"testing"
+
+	"wordbox/internal/sched"
+)
+
+func openTest(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+var payload = `{
+  "sentence": {"text": "It was not until the company exhausted every other option that it turned to the government for a bailout.", "translation": "直到……"},
+  "items": [
+    {"type": "pattern", "expression": "It is not until ... that ...", "meaning": "句型：直到……才……"},
+    {"type": "phrase", "expression": "turn to sb/sth for sth", "meaning": "向……寻求……"},
+    {"type": "word", "expression": "bailout", "meaning": "n. 紧急纾困", "ipa": "/ˈbeɪlaʊt/"},
+    {"type": "单词", "expression": "Reluctantly", "meaning": "adv. 不情愿地", "note": "句中形式：reluctantly"}
+  ]
+}`
+
+func TestAddPayloadAndMerge(t *testing.T) {
+	s := openTest(t)
+	var p Payload
+	if err := json.Unmarshal([]byte(payload), &p); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.AddPayload(p, sched.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Added) != 4 || len(res.Merged) != 0 || res.SentenceID == 0 {
+		t.Fatalf("got %+v", res)
+	}
+	if res.Entries[3].Type != "word" {
+		t.Fatalf("chinese type alias should normalize to word: %+v", res.Entries[3])
+	}
+	it, err := s.GetItemByExpression("en", "Bail-Out")
+	if err == nil {
+		t.Fatalf("bail-out should not match bailout: %+v", it)
+	}
+	it, err = s.GetItemByExpression("en", "bailout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it.Status != sched.StatusNew || it.Sentence == nil || it.Sentence.Text == "" || it.IPA == "" {
+		t.Fatalf("got %+v", it)
+	}
+	if len(it.Examples) != 1 {
+		t.Fatalf("expected 1 example, got %d", len(it.Examples))
+	}
+
+	// 第二次提交：同一个词 + 另一句话 → 合并并追加例句
+	p2 := Payload{
+		Sentence: &SentenceInput{Text: "The government approved a $50bn bailout.", Translation: "政府批准了 500 亿美元的纾困。"},
+		Items:    []ItemInput{{Type: "word", Expression: "bailout", Note: "常与 approve/approve a bailout 搭配"}},
+	}
+	res2, err := s.AddPayload(p2, sched.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.Added) != 0 || len(res2.Merged) != 1 {
+		t.Fatalf("got %+v", res2)
+	}
+	it, _ = s.GetItem(it.ID)
+	if len(it.Examples) != 2 || it.Note == "" {
+		t.Fatalf("merge should append example and note: %+v", it)
+	}
+}
+
+func TestReviewFlowAndUndo(t *testing.T) {
+	s := openTest(t)
+	var p Payload
+	_ = json.Unmarshal([]byte(payload), &p)
+	res, _ := s.AddPayload(p, sched.DefaultConfig())
+	cfg := sched.DefaultConfig()
+	today := s.Today()
+
+	sess, err := s.Session(DefaultSettings(), today)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sess.Items) != 4 || sess.New != 4 || sess.Reviews != 0 {
+		t.Fatalf("session = %+v", sess)
+	}
+	if sess.Items[0].Kind != "new" || sess.Items[0].Preview.Know == "" {
+		t.Fatalf("bad session item %+v", sess.Items[0])
+	}
+
+	// 认识 → 明天到期
+	id := res.Entries[2].ID
+	it, logID, err := s.Review(id, sched.GradeKnow, cfg, s.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it.Interval != 1 || it.Status != sched.StatusLearning || it.Due != AddDays(today, 1) {
+		t.Fatalf("got %+v", it)
+	}
+	sess, _ = s.Session(DefaultSettings(), today)
+	if len(sess.Items) != 3 {
+		t.Fatalf("reviewed item should leave the new queue, got %d", len(sess.Items))
+	}
+	logs, _ := s.Logs(id, 10)
+	if len(logs) != 1 || logs[0].Grade != sched.GradeKnow || logs[0].Before.Status != sched.StatusNew {
+		t.Fatalf("logs = %+v", logs)
+	}
+
+	// 撤销 → 回到 new
+	it, err = s.Undo(logID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it.Status != sched.StatusNew || it.Interval != 0 || it.Due != "" || it.ReviewCount != 0 {
+		t.Fatalf("undo failed: %+v", it)
+	}
+	if _, err := s.Undo(logID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("undo twice should be not found, got %v", err)
+	}
+
+	// 不认识 → 今天再练；再认识 → 明天
+	_, _, _ = s.Review(id, sched.GradeUnknown, cfg, s.Now())
+	it, _ = s.GetItem(id)
+	if it.Due != today || it.Lapses != 1 {
+		t.Fatalf("got %+v", it)
+	}
+	sess, _ = s.Session(DefaultSettings(), today)
+	found := false
+	for _, si := range sess.Items {
+		if si.ID == id && si.Kind == "review" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("lapsed item should be in today's review queue")
+	}
+	it, _, _ = s.Review(id, sched.GradeKnow, cfg, s.Now())
+	if it.Interval != 1 || it.Repetitions != 1 {
+		t.Fatalf("got %+v", it)
+	}
+
+	// Dashboard
+	d, err := s.Dashboard(DefaultSettings(), today)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Total != 4 || d.DoneToday != 2 || d.CorrectToday != 1 || d.ReviewedToday != true || d.Streak != 1 || d.Queue != 3 {
+		t.Fatalf("dashboard = %+v", d)
+	}
+	if d.Retention7 != 0.5 {
+		t.Fatalf("retention = %v", d.Retention7)
+	}
+	if len(d.Forecast) != 30 || len(d.Daily) != 84 {
+		t.Fatalf("forecast/daily length wrong")
+	}
+	// 新词上限：今日已学 1 个新词 → 只剩 3 个新词
+	if d.NewToday != DefaultSettings().DailyNew-1 {
+		t.Fatalf("new today = %d", d.NewToday)
+	}
+}
+
+func TestDailyLimits(t *testing.T) {
+	s := openTest(t)
+	for i := 0; i < 5; i++ {
+		_, err := s.AddPayload(Payload{Items: []ItemInput{{Expression: "word" + string(rune('a'+i)), Meaning: "x"}}}, sched.DefaultConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	st := DefaultSettings()
+	st.DailyNew = 2
+	sess, _ := s.Session(st, s.Today())
+	if sess.New != 2 {
+		t.Fatalf("daily_new limit ignored: %d", sess.New)
+	}
+	// 学 2 个 → 队列为空
+	for _, it := range sess.Items {
+		_, _, err := s.Review(it.ID, sched.GradeFuzzy, st.Sched, s.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	sess, _ = s.Session(st, s.Today())
+	if len(sess.Items) != 0 {
+		t.Fatalf("queue should be empty, got %d", len(sess.Items))
+	}
+}
+
+func TestExportImportRoundTrip(t *testing.T) {
+	a := openTest(t)
+	var p Payload
+	_ = json.Unmarshal([]byte(payload), &p)
+	res, _ := a.AddPayload(p, sched.DefaultConfig())
+	_, _, _ = a.Review(res.Entries[0].ID, sched.GradeKnow, sched.DefaultConfig(), a.Now())
+	_, _ = a.SetStatus(res.Entries[1].ID, sched.StatusMastered)
+
+	ex, err := a.Export()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ex.Items) != 4 || len(ex.Sentences) != 1 || len(ex.Examples) != 4 || len(ex.Logs) != 1 {
+		t.Fatalf("export = %+v", ex)
+	}
+
+	b := openTest(t)
+	added, merged, err := b.Import(ex, sched.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added != 4 || merged != 0 {
+		t.Fatalf("added=%d merged=%d", added, merged)
+	}
+	it, _ := b.GetItemByExpression("en", "bailout")
+	if it == nil || it.Status != sched.StatusNew || len(it.Examples) != 1 {
+		t.Fatalf("imported item = %+v", it)
+	}
+	learned, _ := b.GetItemByExpression("en", "it is not until ... that ...")
+	if learned.Interval != 1 || learned.ReviewCount != 1 {
+		t.Fatalf("progress should be restored: %+v", learned)
+	}
+	// 再导一次 → 全部合并
+	added, merged, _ = b.Import(ex, sched.DefaultConfig())
+	if added != 0 || merged != 4 {
+		t.Fatalf("re-import: added=%d merged=%d", added, merged)
+	}
+
+	var buf bytes.Buffer
+	if err := b.WriteCSV(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(buf.Bytes(), []byte("bailout")) {
+		t.Fatalf("csv missing item")
+	}
+}
+
+func TestUpdateDeleteAndValidation(t *testing.T) {
+	s := openTest(t)
+	res, err := s.AddPayload(Payload{Items: []ItemInput{{Expression: "alpha"}, {Expression: "beta"}}}, sched.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	alpha := res.Entries[0].ID
+	if _, err := s.UpdateItem(alpha, ItemInput{Expression: "beta"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("duplicate should be invalid: %v", err)
+	}
+	it, err := s.UpdateItem(alpha, ItemInput{Expression: "Alpha", Meaning: "n. 阿尔法", Type: "word"})
+	if err != nil || it.Meaning != "n. 阿尔法" || it.Expression != "Alpha" {
+		t.Fatalf("update: %+v %v", it, err)
+	}
+	if _, err := s.ResetItem(alpha, sched.DefaultConfig()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MakeDue(alpha); err != nil {
+		t.Fatal(err)
+	}
+	it, _ = s.GetItem(alpha)
+	if it.Status != sched.StatusLearning || it.Due != s.Today() {
+		t.Fatalf("make due: %+v", it)
+	}
+	if _, _, err := s.Review(9999, sched.GradeKnow, sched.DefaultConfig(), s.Now()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("want not found, got %v", err)
+	}
+	if _, _, err := s.Review(alpha, "great", sched.DefaultConfig(), s.Now()); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("want invalid, got %v", err)
+	}
+	if err := s.DeleteItem(alpha); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteItem(alpha); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("want not found, got %v", err)
+	}
+	items, total, _ := s.ListItems(ItemFilter{Q: "beta"})
+	if total != 1 || len(items) != 1 {
+		t.Fatalf("list = %d/%d", len(items), total)
+	}
+	// Normalize 边界
+	for in, want := range map[string]string{"  Take  It into Account. ": "take it into account", "“resilient”": "resilient", "well-known": "well-known"} {
+		if got := Normalize(in); got != want {
+			t.Errorf("normalize(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestDailyTotalCap(t *testing.T) {
+	s := openTest(t)
+	var ids []int64
+	for i := 0; i < 6; i++ {
+		res, err := s.AddPayload(Payload{Items: []ItemInput{{Expression: "cap" + string(rune('a'+i))}}}, sched.DefaultConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, res.Entries[0].ID)
+	}
+	st := DefaultSettings()
+	st.DailyTotal = 3
+	today := s.Today()
+
+	// 6 个新词，总量 3 → 只出 3 个
+	sess, _ := s.Session(st, today)
+	if len(sess.Items) != 3 || sess.New != 3 {
+		t.Fatalf("want 3 new, got %+v", sess)
+	}
+	d, _ := s.Dashboard(st, today)
+	if d.LeftToday != 3 || d.DailyTotal != 3 {
+		t.Fatalf("quota before: %+v", d)
+	}
+
+	// 学完这 3 个（其中 1 个答错 → 重新排队，今天仍到期）
+	cfg := sched.DefaultConfig()
+	for i, it := range sess.Items {
+		g := sched.GradeKnow
+		if i == 0 {
+			g = sched.GradeUnknown
+		}
+		if _, _, err := s.Review(it.ID, g, cfg, s.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 再生成队列：只剩那个答错的词（它不重复占额度），新词不再出现
+	sess, _ = s.Session(st, today)
+	if len(sess.Items) != 1 || sess.Items[0].ID != ids[0] || sess.Items[0].Kind != "review" {
+		t.Fatalf("only the lapsed item should remain: %+v", sess.Items)
+	}
+	d, _ = s.Dashboard(st, today)
+	if d.LeftToday != 0 || d.DistinctToday != 3 {
+		t.Fatalf("quota after: left=%d distinct=%d", d.LeftToday, d.DistinctToday)
+	}
+
+	// 把答错的词答对 → 队列为空，尽管 daily_new 还允许
+	if _, _, err := s.Review(ids[0], sched.GradeKnow, cfg, s.Now()); err != nil {
+		t.Fatal(err)
+	}
+	sess, _ = s.Session(st, today)
+	if len(sess.Items) != 0 {
+		t.Fatalf("queue should be empty under the cap, got %d", len(sess.Items))
+	}
+
+	// 到期复习优先于新词：明天，总量 4，有 3 个到期 → 3 复习 + 1 新词
+	tomorrow := AddDays(today, 1)
+	st.DailyTotal = 4
+	sess, _ = s.Session(st, tomorrow)
+	reviews, fresh := 0, 0
+	for _, it := range sess.Items {
+		if it.Kind == "review" {
+			reviews++
+		} else {
+			fresh++
+		}
+	}
+	if reviews != 3 || fresh != 1 {
+		t.Fatalf("want 3 reviews + 1 new, got %d/%d: %+v", reviews, fresh, sess.Items)
+	}
+
+	// 每日新词仍单独生效：总量 10、每日新词 1 → 明天 3 复习 + 1 新词
+	st.DailyTotal, st.DailyNew = 10, 1
+	sess, _ = s.Session(st, tomorrow)
+	fresh = 0
+	for _, it := range sess.Items {
+		if it.Kind == "new" {
+			fresh++
+		}
+	}
+	if fresh != 1 {
+		t.Fatalf("daily_new should still cap new items, got %d", fresh)
+	}
+
+	// 保存时校验
+	st.DailyTotal = -5
+	if saved, err := s.SaveSettings(st); err != nil || saved.DailyTotal != 0 {
+		t.Fatalf("negative total should be clamped: %d %v", saved.DailyTotal, err)
+	}
+}

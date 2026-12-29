@@ -1,0 +1,183 @@
+export type ItemType = 'word' | 'phrase' | 'pattern'
+export type ItemStatus = 'new' | 'learning' | 'mastered'
+export type Grade = 'unknown' | 'fuzzy' | 'know'
+
+export interface SchedState {
+  status: ItemStatus
+  ease: number
+  interval: number
+  repetitions: number
+  lapses: number
+}
+
+export interface Sentence {
+  id: number
+  text: string
+  translation?: string
+  source?: string
+  created_at: string
+}
+
+export interface Example {
+  id: number
+  item_id: number
+  sentence_id: number
+  text: string
+  translation?: string
+  source?: string
+}
+
+export interface Item {
+  id: number
+  language: string
+  type: ItemType
+  expression: string
+  meaning: string
+  ipa?: string
+  note?: string
+  tags?: string
+  status: ItemStatus
+  ease: number
+  interval: number
+  repetitions: number
+  lapses: number
+  due?: string
+  last_reviewed?: string
+  review_count: number
+  sentence?: Sentence | null
+  examples?: Example[] | null
+  created_at: string
+  updated_at: string
+}
+
+export interface Preview {
+  know: string
+  fuzzy: string
+  unknown: string
+}
+
+export interface SessionItem extends Item {
+  kind: 'review' | 'new'
+  preview: Preview
+}
+
+export interface Session {
+  today: string
+  reviews: number
+  new: number
+  items: SessionItem[]
+}
+
+export interface DayCount {
+  date: string
+  count: number
+}
+
+export interface DayGrades {
+  date: string
+  know: number
+  fuzzy: number
+  unknown: number
+}
+
+export interface Dashboard {
+  today: string
+  total: number
+  new: number
+  learning: number
+  mastered: number
+  due_today: number
+  daily_total: number
+  left_today: number
+  distinct_today: number
+  new_today: number
+  new_learned_today: number
+  done_today: number
+  correct_today: number
+  retention_7: number
+  streak: number
+  reviewed_today: boolean
+  queue: number
+  forecast: DayCount[]
+  daily: DayCount[]
+}
+
+export interface SchedConfig {
+  default_ease: number
+  min_ease: number
+  max_ease: number
+  first_interval: number
+  second_factor: number
+  fuzzy_factor: number
+  max_interval: number
+}
+
+export interface Settings {
+  daily_total: number
+  daily_new: number
+  daily_review: number
+  sched: SchedConfig
+}
+
+export interface ReviewLog {
+  id: number
+  item_id: number
+  grade: Grade
+  before: SchedState
+  after: SchedState
+  due_before: string
+  due_after: string
+  reviewed_at: string
+}
+
+export interface Stats {
+  dashboard: Dashboard
+  by_type: Record<string, number>
+  by_status: Record<string, number>
+  by_language: Record<string, number>
+  mature: number
+  young: number
+  avg_ease: number
+  total_reviews: number
+  retention_30: number
+  grades_30: Record<string, number>
+  daily_grades: DayGrades[]
+  ease_histogram: number[]
+  interval_histogram: number[]
+  top_lapses: Item[]
+}
+
+export interface ItemInput {
+  language?: string
+  type: ItemType
+  expression: string
+  meaning: string
+  ipa?: string
+  note?: string
+  tags?: string
+}
+
+export interface Payload {
+  sentence?: { text: string; translation?: string; source?: string }
+  items: ItemInput[]
+}
+
+export interface PrefNote {
+  at: string
+  text: string
+}
+
+/** AI 在对话中逐步形成的记录偏好 */
+export interface Preferences {
+  onboarded: boolean
+  auto_record: boolean
+  difficulty: string
+  goal: string
+  max_per_sentence: number
+  focus: string[]
+  topics: string[]
+  avoid: string[]
+  languages: string[]
+  notes: PrefNote[]
+  updated_at: string
+}

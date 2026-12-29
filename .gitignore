@@ -1,0 +1,23 @@
+# 二进制与本地数据
+/wordbox
+/wordbox.exe*
+
+# 安装到工作区的 skill（含绝对路径，由 `wordbox skill install` 生成）
+/.agents/
+*.db
+*.db-wal
+*.db-shm
+
+# 前端依赖与构建产物（dist 由 npm run build 生成，只保留目录占位）
+web/node_modules/
+web/.vite/
+*.tsbuildinfo
+internal/web/dist/*
+!internal/web/dist/.gitkeep
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.pi
