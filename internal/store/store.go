@@ -291,15 +291,25 @@ type ItemInput struct {
 	Tags       string `json:"tags,omitempty"`
 }
 
-// Payload add 命令 / API 的输入。
+// SentencePack 一句话，以及**从这句话里**提取的词条。
+type SentencePack struct {
+	Text        string      `json:"text"`
+	Translation string      `json:"translation,omitempty"`
+	Source      string      `json:"source,omitempty"`
+	Items       []ItemInput `json:"items"`
+}
+
+// Payload add 命令 / API 的输入：一个或多个"句子 + 从该句提取的词条"。
+//
+//	{"sentences": [{"text": "...", "translation": "...", "items": [{"type": "word", "expression": "...", "meaning": "..."}]}]}
 type Payload struct {
-	Sentence *SentenceInput `json:"sentence,omitempty"`
-	Items    []ItemInput    `json:"items"`
+	Sentences []SentencePack `json:"sentences"`
 }
 
 // AddResult add 的结果。
 type AddResult struct {
 	SentenceID int64      `json:"sentence_id"`
+	Warnings   []string   `json:"warnings,omitempty"`
 	Added      []string   `json:"added"`
 	Merged     []string   `json:"merged"`
 	Items      []Item     `json:"items"`
@@ -460,10 +470,14 @@ func insertSentenceTx(tx *sql.Tx, in SentenceInput, now string) (int64, error) {
 	return id, nil
 }
 
-// AddPayload 写入一个句子及其提取的词条。已存在的词条会被合并（补充释义、追加例句）。
+// AddPayload 写入一句或多句话，以及各自提取出的词条。已存在的词条会被合并（补充释义、追加例句）。
 func (s *Store) AddPayload(p Payload, cfg sched.Config) (*AddResult, error) {
 	res := &AddResult{Added: []string{}, Merged: []string{}, Items: []Item{}, Entries: []AddEntry{}}
-	if len(p.Items) == 0 {
+	total := 0
+	for _, pk := range p.Sentences {
+		total += len(pk.Items)
+	}
+	if total == 0 {
 		return res, nil
 	}
 	tx, err := s.db.Begin()
@@ -472,94 +486,95 @@ func (s *Store) AddPayload(p Payload, cfg sched.Config) (*AddResult, error) {
 	}
 	defer tx.Rollback()
 	now := s.now().Format(time.RFC3339)
-	var sentID int64
-	if p.Sentence != nil {
-		sentID, err = insertSentenceTx(tx, *p.Sentence, now)
-		if err != nil {
-			return nil, err
-		}
-	}
-	res.SentenceID = sentID
 	ids := []int64{}
-	for _, in := range p.Items {
-		expr := strings.TrimSpace(in.Expression)
-		if expr == "" {
-			continue
-		}
-		lang := strings.ToLower(strings.TrimSpace(in.Language))
-		if lang == "" {
-			lang = "en"
-		}
-		typ := NormalizeType(in.Type)
-		norm := Normalize(expr)
-		if norm == "" {
-			continue
-		}
-		existing, err := queryItems(tx, `WHERE i.language=? AND i.normalized=?`, lang, norm)
+	for _, pk := range p.Sentences {
+		sentID, err := insertSentenceTx(tx, SentenceInput{Text: pk.Text, Translation: pk.Translation, Source: pk.Source}, now)
 		if err != nil {
 			return nil, err
 		}
-		if len(existing) == 0 {
-			st := cfg.NewState()
-			r, err := tx.Exec(`INSERT INTO items(language, type, expression, normalized, meaning, ipa, note, tags,
-				status, ease, interval, repetitions, lapses, due, last_reviewed, review_count, sentence_id, created_at, updated_at)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-				lang, typ, expr, norm, strings.TrimSpace(in.Meaning), strings.TrimSpace(in.IPA), strings.TrimSpace(in.Note), strings.TrimSpace(in.Tags),
-				string(st.Status), st.Ease, st.Interval, st.Repetitions, st.Lapses, "", "", 0, nullableID(sentID), now, now)
+		if res.SentenceID == 0 {
+			res.SentenceID = sentID
+		}
+		for _, in := range pk.Items {
+			expr := strings.TrimSpace(in.Expression)
+			if expr == "" {
+				continue
+			}
+			lang := strings.ToLower(strings.TrimSpace(in.Language))
+			if lang == "" {
+				lang = "en"
+			}
+			typ := NormalizeType(in.Type)
+			norm := Normalize(expr)
+			if norm == "" {
+				continue
+			}
+			existing, err := queryItems(tx, `WHERE i.language=? AND i.normalized=?`, lang, norm)
 			if err != nil {
 				return nil, err
 			}
-			id, _ := r.LastInsertId()
+			if len(existing) == 0 {
+				st := cfg.NewState()
+				r, err := tx.Exec(`INSERT INTO items(language, type, expression, normalized, meaning, ipa, note, tags,
+					status, ease, interval, repetitions, lapses, due, last_reviewed, review_count, sentence_id, created_at, updated_at)
+					VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+					lang, typ, expr, norm, strings.TrimSpace(in.Meaning), strings.TrimSpace(in.IPA), strings.TrimSpace(in.Note), strings.TrimSpace(in.Tags),
+					string(st.Status), st.Ease, st.Interval, st.Repetitions, st.Lapses, "", "", 0, nullableID(sentID), now, now)
+				if err != nil {
+					return nil, err
+				}
+				id, _ := r.LastInsertId()
+				if sentID > 0 {
+					if _, err := tx.Exec(`INSERT OR IGNORE INTO examples(item_id, sentence_id, created_at) VALUES (?,?,?)`, id, sentID, now); err != nil {
+						return nil, err
+					}
+				}
+				ids = append(ids, id)
+				res.Added = append(res.Added, expr)
+				res.Entries = append(res.Entries, AddEntry{ID: id, Expression: expr, Type: typ, Meaning: strings.TrimSpace(in.Meaning), Action: "added"})
+				continue
+			}
+			it := existing[0]
+			sets := []string{"updated_at=?"}
+			args := []any{now}
+			if (strings.TrimSpace(it.Meaning) == "" || it.Meaning == MasteredPlaceholder) && strings.TrimSpace(in.Meaning) != "" {
+				sets = append(sets, "meaning=?")
+				args = append(args, strings.TrimSpace(in.Meaning))
+			}
+			if it.IPA == "" && strings.TrimSpace(in.IPA) != "" {
+				sets = append(sets, "ipa=?")
+				args = append(args, strings.TrimSpace(in.IPA))
+			}
+			if it.Tags == "" && strings.TrimSpace(in.Tags) != "" {
+				sets = append(sets, "tags=?")
+				args = append(args, strings.TrimSpace(in.Tags))
+			}
+			if n := strings.TrimSpace(in.Note); n != "" && !strings.Contains(it.Note, n) {
+				note := it.Note
+				if note != "" {
+					note += "\n"
+				}
+				note += n
+				sets = append(sets, "note=?")
+				args = append(args, note)
+			}
+			if it.Sentence == nil && sentID > 0 {
+				sets = append(sets, "sentence_id=?")
+				args = append(args, sentID)
+			}
+			args = append(args, it.ID)
+			if _, err := tx.Exec(`UPDATE items SET `+strings.Join(sets, ", ")+` WHERE id=?`, args...); err != nil {
+				return nil, err
+			}
 			if sentID > 0 {
-				if _, err := tx.Exec(`INSERT OR IGNORE INTO examples(item_id, sentence_id, created_at) VALUES (?,?,?)`, id, sentID, now); err != nil {
+				if _, err := tx.Exec(`INSERT OR IGNORE INTO examples(item_id, sentence_id, created_at) VALUES (?,?,?)`, it.ID, sentID, now); err != nil {
 					return nil, err
 				}
 			}
-			ids = append(ids, id)
-			res.Added = append(res.Added, expr)
-			res.Entries = append(res.Entries, AddEntry{ID: id, Expression: expr, Type: typ, Meaning: strings.TrimSpace(in.Meaning), Action: "added"})
-			continue
+			ids = append(ids, it.ID)
+			res.Merged = append(res.Merged, expr)
+			res.Entries = append(res.Entries, AddEntry{ID: it.ID, Expression: it.Expression, Type: it.Type, Meaning: it.Meaning, Action: "merged"})
 		}
-		it := existing[0]
-		sets := []string{"updated_at=?"}
-		args := []any{now}
-		if (strings.TrimSpace(it.Meaning) == "" || it.Meaning == MasteredPlaceholder) && strings.TrimSpace(in.Meaning) != "" {
-			sets = append(sets, "meaning=?")
-			args = append(args, strings.TrimSpace(in.Meaning))
-		}
-		if it.IPA == "" && strings.TrimSpace(in.IPA) != "" {
-			sets = append(sets, "ipa=?")
-			args = append(args, strings.TrimSpace(in.IPA))
-		}
-		if it.Tags == "" && strings.TrimSpace(in.Tags) != "" {
-			sets = append(sets, "tags=?")
-			args = append(args, strings.TrimSpace(in.Tags))
-		}
-		if n := strings.TrimSpace(in.Note); n != "" && !strings.Contains(it.Note, n) {
-			note := it.Note
-			if note != "" {
-				note += "\n"
-			}
-			note += n
-			sets = append(sets, "note=?")
-			args = append(args, note)
-		}
-		if it.Sentence == nil && sentID > 0 {
-			sets = append(sets, "sentence_id=?")
-			args = append(args, sentID)
-		}
-		args = append(args, it.ID)
-		if _, err := tx.Exec(`UPDATE items SET `+strings.Join(sets, ", ")+` WHERE id=?`, args...); err != nil {
-			return nil, err
-		}
-		if sentID > 0 {
-			if _, err := tx.Exec(`INSERT OR IGNORE INTO examples(item_id, sentence_id, created_at) VALUES (?,?,?)`, it.ID, sentID, now); err != nil {
-				return nil, err
-			}
-		}
-		ids = append(ids, it.ID)
-		res.Merged = append(res.Merged, expr)
-		res.Entries = append(res.Entries, AddEntry{ID: it.ID, Expression: it.Expression, Type: it.Type, Meaning: it.Meaning, Action: "merged"})
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -571,6 +586,153 @@ func (s *Store) AddPayload(p Payload, cfg sched.Config) (*AddResult, error) {
 		}
 	}
 	return res, nil
+}
+
+// ExtractedFrom 判断 expression 能否在原句里找到，用于校验"词条确实取自这句话"。
+// 宽容处理：大小写、弯引号、词尾变形（词干前缀匹配）、句式里的 ... 与 sb/sth 占位。
+func ExtractedFrom(sentence, expression string) bool {
+	sentence = prose(sentence)
+	for _, f := range fragments(expression) {
+		if f == "" {
+			continue
+		}
+		if !wordsFound(sentence, f) {
+			return false
+		}
+	}
+	return len(fragments(expression)) > 0
+}
+
+// NotExtracted 返回 expression 中在原句里找不到的片段（空表示全部找到）。
+func NotExtracted(sentence, expression string) []string {
+	sentence = prose(sentence)
+	var miss []string
+	for _, f := range fragments(expression) {
+		if f != "" && !wordsFound(sentence, f) {
+			miss = append(miss, f)
+		}
+	}
+	return miss
+}
+
+// fragments 把表达按 ... 和 sb/sth 占位切成需要分别匹配的片段。
+func fragments(expression string) []string {
+	expression = strings.Join(strings.Fields(expression), " ")
+	seps := []string{"...", "…", "sb/sth", "someone", "something", "sb", "sth"}
+	rest := strings.ToLower(expression)
+	var frags []string
+	for {
+		lowest, best := -1, ""
+		for _, sep := range seps {
+			if i := strings.Index(rest, sep); i >= 0 && (lowest < 0 || i < lowest) {
+				lowest, best = i, sep
+			}
+		}
+		if lowest < 0 {
+			break
+		}
+		frags = append(frags, rest[:lowest])
+		rest = rest[lowest+len(best):]
+	}
+	frags = append(frags, rest)
+	out := frags[:0]
+	for _, f := range frags {
+		f = strings.Trim(f, " \t.,;:!?\"'()[]-–—~")
+		if f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// functionWords 变形不规则的虚词：句中形式可能与表达不同，视为匹配。
+var functionWords = map[string]bool{
+	"be": true, "am": true, "is": true, "are": true, "was": true, "were": true, "been": true, "being": true,
+	"do": true, "does": true, "did": true, "done": true, "have": true, "has": true, "had": true,
+	"will": true, "would": true, "shall": true, "should": true, "can": true, "could": true, "may": true, "might": true, "must": true,
+}
+
+// wordsFound 片段里每个词都要能在句中找到（允许词尾变形：按词干前缀匹配）。
+func wordsFound(sentence, frag string) bool {
+	for _, w := range strings.Fields(frag) {
+		if functionWords[w] || strings.Contains(sentence, w) {
+			continue
+		}
+		matched := false
+		for cut := 1; cut <= 3 && len(w)-cut >= 3; cut++ {
+			if strings.Contains(sentence, w[:len(w)-cut]) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+// prose 把句子做成用于匹配的宽松形式。
+func prose(s string) string {
+	s = strings.Map(func(r rune) rune {
+		switch r {
+		case '’', '‘':
+			return '\''
+		case '“', '”':
+			return '"'
+		}
+		return r
+	}, s)
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+// DeleteExample 删除词条的一条例句；若它是词条的主例句则顺延到下一条；
+// 这句话不再被任何词条引用时一并删除。
+func (s *Store) DeleteExample(itemID, sentenceID int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM examples WHERE item_id=? AND sentence_id=?`, itemID, sentenceID); err != nil {
+		return err
+	}
+	var primary sql.NullInt64
+	if err := tx.QueryRow(`SELECT sentence_id FROM items WHERE id=?`, itemID).Scan(&primary); err != nil {
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("词条 #%d 不存在", itemID)
+		}
+		return err
+	}
+	if primary.Valid && primary.Int64 == sentenceID {
+		var next sql.NullInt64
+		_ = tx.QueryRow(`SELECT MIN(sentence_id) FROM examples WHERE item_id=?`, itemID).Scan(&next)
+		if _, err := tx.Exec(`UPDATE items SET sentence_id=?, updated_at=? WHERE id=?`, next, s.now().Format(time.RFC3339), itemID); err != nil {
+			return err
+		}
+	}
+	var refs int
+	if err := tx.QueryRow(`SELECT (SELECT COUNT(*) FROM examples WHERE sentence_id=?) + (SELECT COUNT(*) FROM items WHERE sentence_id=?)`, sentenceID, sentenceID).Scan(&refs); err != nil {
+		return err
+	}
+	if refs == 0 {
+		if _, err := tx.Exec(`DELETE FROM sentences WHERE id=?`, sentenceID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteExampleByID 按 examples 行 id 删除例句，返回所属词条 id。
+func (s *Store) DeleteExampleByID(id int64) (int64, error) {
+	var itemID, sentID int64
+	if err := s.db.QueryRow(`SELECT item_id, sentence_id FROM examples WHERE id=?`, id).Scan(&itemID, &sentID); err != nil {
+		if err == sql.ErrNoRows {
+			return 0, fmt.Errorf("例句 #%d 不存在", id)
+		}
+		return 0, err
+	}
+	return itemID, s.DeleteExample(itemID, sentID)
 }
 
 // ItemFilter 列表过滤条件。

@@ -36,12 +36,23 @@ type SessionItem struct {
 	Preview sched.Preview `json:"preview"`
 }
 
+// LastLog 最近一次评价（供撤销）。
+type LastLog struct {
+	ID     int64       `json:"id"`
+	ItemID int64       `json:"item_id"`
+	Grade  sched.Grade `json:"grade"`
+}
+
 // Session 今日学习队列（先复习、后新词，与默默背单词一致）。
+// Done / Grades / LastLog 来自数据库里今天的记录，重新打开应用后进度得以延续。
 type Session struct {
-	Today   string        `json:"today"`
-	Reviews int           `json:"reviews"`
-	New     int           `json:"new"`
-	Items   []SessionItem `json:"items"`
+	Today   string         `json:"today"`
+	Reviews int            `json:"reviews"`
+	New     int            `json:"new"`
+	Items   []SessionItem  `json:"items"`
+	Done    int            `json:"done"`   // 今天已作答次数（含答错后再答）
+	Grades  map[string]int `json:"grades"` // 今天各档评价次数 know / fuzzy / unknown
+	LastLog *LastLog       `json:"last_log,omitempty"`
 }
 
 // reviewedToday 返回今天学过的词条 ID 集合（同一词条多次评价只算一次）。
@@ -74,7 +85,26 @@ func (s *Store) reviewedToday(today string) (map[int64]bool, int, error) {
 func (s *Store) Session(st Settings, today string) (*Session, error) {
 	cfg := st.Sched
 	now := s.now()
-	sess := &Session{Today: today, Items: []SessionItem{}}
+	sess := &Session{Today: today, Items: []SessionItem{}, Grades: map[string]int{"know": 0, "fuzzy": 0, "unknown": 0}}
+
+	// 今天已有的作答：进度、计数、最近一次评价
+	var err error
+	if err := s.count(&sess.Done, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)=?`, today); err != nil {
+		return nil, err
+	}
+	if sess.Grades, err = groupBy(s.db, `SELECT grade, COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)=? GROUP BY grade`, today); err != nil {
+		return nil, err
+	}
+	for _, g := range []string{"know", "fuzzy", "unknown"} {
+		if _, ok := sess.Grades[g]; !ok {
+			sess.Grades[g] = 0
+		}
+	}
+	if row := s.db.QueryRow(`SELECT `+logCols+` FROM review_log WHERE substr(reviewed_at,1,10)=? ORDER BY id DESC LIMIT 1`, today); row != nil {
+		if l, err := scanLog(row); err == nil {
+			sess.LastLog = &LastLog{ID: l.ID, ItemID: l.ItemID, Grade: l.Grade}
+		}
+	}
 
 	reviewed, newLearned, err := s.reviewedToday(today)
 	if err != nil {

@@ -228,6 +228,18 @@ export function ItemSheet({ id, onClose, navigate }: { id: number; onClose: () =
                       <Highlight text={e.text} expression={it.expression} />
                     </span>
                     <SpeakButton text={e.text} size={16} />
+                    {'id' in e && (
+                      <button
+                        className="icon-btn plain"
+                        title="删除例句"
+                        aria-label="删除例句"
+                        disabled={saving}
+                        onClick={() => void act(() => api.del(`/api/examples/${e.id}`), '已删除例句')}
+                        type="button"
+                      >
+                        <Icon name="xmark" size={14} />
+                      </button>
+                    )}
                   </div>
                   {e.translation && <div className="tr">{e.translation}</div>}
                   {e.source && <div className="tr muted">{e.source}</div>}

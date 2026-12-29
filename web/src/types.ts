@@ -61,11 +61,21 @@ export interface SessionItem extends Item {
   preview: Preview
 }
 
+export interface LastLog {
+  id: number
+  item_id: number
+  grade: Grade
+}
+
 export interface Session {
   today: string
   reviews: number
   new: number
   items: SessionItem[]
+  /** 今天已作答次数（含答错后再答）——重新打开后进度得以延续 */
+  done: number
+  grades: Record<Grade, number>
+  last_log?: LastLog
 }
 
 export interface DayCount {

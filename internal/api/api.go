@@ -40,6 +40,7 @@ func New(st *store.Store, static fs.FS) *Server {
 	m.HandleFunc("GET /api/items/{id}", s.getItem)
 	m.HandleFunc("PUT /api/items/{id}", s.updateItem)
 	m.HandleFunc("DELETE /api/items/{id}", s.deleteItem)
+	m.HandleFunc("DELETE /api/examples/{id}", s.deleteExample)
 	m.HandleFunc("POST /api/items/{id}/status", s.itemStatus)
 	m.HandleFunc("POST /api/items/{id}/reset", s.itemReset)
 	m.HandleFunc("POST /api/items/{id}/due", s.itemDue)
@@ -272,6 +273,20 @@ func (s *Server) deleteItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) deleteExample(w http.ResponseWriter, r *http.Request) {
+	id, err := s.pathID(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	itemID, err := s.st.DeleteExampleByID(id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "item_id": itemID})
 }
 
 func (s *Server) itemStatus(w http.ResponseWriter, r *http.Request) {

@@ -21,12 +21,17 @@ func openTest(t *testing.T) *Store {
 }
 
 var payload = `{
-  "sentence": {"text": "It was not until the company exhausted every other option that it turned to the government for a bailout.", "translation": "直到……"},
-  "items": [
-    {"type": "pattern", "expression": "It is not until ... that ...", "meaning": "句型：直到……才……"},
-    {"type": "phrase", "expression": "turn to sb/sth for sth", "meaning": "向……寻求……"},
-    {"type": "word", "expression": "bailout", "meaning": "n. 紧急纾困", "ipa": "/ˈbeɪlaʊt/"},
-    {"type": "单词", "expression": "Reluctantly", "meaning": "adv. 不情愿地", "note": "句中形式：reluctantly"}
+  "sentences": [
+    {
+      "text": "It was not until the company exhausted every other option that it turned to the government for a bailout.",
+      "translation": "直到……",
+      "items": [
+        {"type": "pattern", "expression": "It is not until ... that ...", "meaning": "句型：直到……才……"},
+        {"type": "phrase", "expression": "turn to sb/sth for sth", "meaning": "向……寻求……"},
+        {"type": "word", "expression": "bailout", "meaning": "n. 紧急纾困", "ipa": "/ˈbeɪlaʊt/"},
+        {"type": "word", "expression": "exhaust", "meaning": "v. 耗尽"}
+      ]
+    }
   ]
 }`
 
@@ -62,10 +67,11 @@ func TestAddPayloadAndMerge(t *testing.T) {
 	}
 
 	// 第二次提交：同一个词 + 另一句话 → 合并并追加例句
-	p2 := Payload{
-		Sentence: &SentenceInput{Text: "The government approved a $50bn bailout.", Translation: "政府批准了 500 亿美元的纾困。"},
-		Items:    []ItemInput{{Type: "word", Expression: "bailout", Note: "常与 approve/approve a bailout 搭配"}},
-	}
+	p2 := Payload{Sentences: []SentencePack{{
+		Text:        "The government approved a $50bn bailout.",
+		Translation: "政府批准了 500 亿美元的纾困。",
+		Items:       []ItemInput{{Type: "word", Expression: "bailout", Note: "常与 approve/approve a bailout 搭配"}},
+	}}}
 	res2, err := s.AddPayload(p2, sched.DefaultConfig())
 	if err != nil {
 		t.Fatal(err)
@@ -149,6 +155,15 @@ func TestReviewFlowAndUndo(t *testing.T) {
 		t.Fatalf("got %+v", it)
 	}
 
+	// 重新打开：进度与计数来自数据库，最近一次评价可撤销
+	sess, _ = s.Session(DefaultSettings(), today)
+	if sess.Done != 2 || sess.Grades["unknown"] != 1 || sess.Grades["know"] != 1 || sess.Grades["fuzzy"] != 0 {
+		t.Fatalf("session progress not persisted: done=%d grades=%+v", sess.Done, sess.Grades)
+	}
+	if sess.LastLog == nil || sess.LastLog.Grade != sched.GradeKnow || sess.LastLog.ItemID != id {
+		t.Fatalf("last log = %+v", sess.LastLog)
+	}
+
 	// Dashboard
 	d, err := s.Dashboard(DefaultSettings(), today)
 	if err != nil {
@@ -172,7 +187,7 @@ func TestReviewFlowAndUndo(t *testing.T) {
 func TestDailyLimits(t *testing.T) {
 	s := openTest(t)
 	for i := 0; i < 5; i++ {
-		_, err := s.AddPayload(Payload{Items: []ItemInput{{Expression: "word" + string(rune('a'+i)), Meaning: "x"}}}, sched.DefaultConfig())
+		_, err := s.AddPayload(Payload{Sentences: []SentencePack{{Items: []ItemInput{{Expression: "word" + string(rune('a'+i)), Meaning: "x"}}}}}, sched.DefaultConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -245,7 +260,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 
 func TestUpdateDeleteAndValidation(t *testing.T) {
 	s := openTest(t)
-	res, err := s.AddPayload(Payload{Items: []ItemInput{{Expression: "alpha"}, {Expression: "beta"}}}, sched.DefaultConfig())
+	res, err := s.AddPayload(Payload{Sentences: []SentencePack{{Items: []ItemInput{{Expression: "alpha"}, {Expression: "beta"}}}}}, sched.DefaultConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +310,7 @@ func TestDailyTotalCap(t *testing.T) {
 	s := openTest(t)
 	var ids []int64
 	for i := 0; i < 6; i++ {
-		res, err := s.AddPayload(Payload{Items: []ItemInput{{Expression: "cap" + string(rune('a'+i))}}}, sched.DefaultConfig())
+		res, err := s.AddPayload(Payload{Sentences: []SentencePack{{Items: []ItemInput{{Expression: "cap" + string(rune('a'+i))}}}}}, sched.DefaultConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -378,5 +393,73 @@ func TestDailyTotalCap(t *testing.T) {
 	st.DailyTotal = -5
 	if saved, err := s.SaveSettings(st); err != nil || saved.DailyTotal != 0 {
 		t.Fatalf("negative total should be clamped: %d %v", saved.DailyTotal, err)
+	}
+}
+
+func TestDeleteExampleAndExtractedFrom(t *testing.T) {
+	s := openTest(t)
+	defer s.Close()
+	cfg := sched.DefaultConfig()
+	if _, err := s.AddPayload(Payload{Sentences: []SentencePack{
+		{Text: "He ended up paying the bill.", Items: []ItemInput{{Expression: "end up", Meaning: "最终（做某事）"}}},
+	}}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddPayload(Payload{Sentences: []SentencePack{
+		{Text: "We ended up staying home.", Items: []ItemInput{{Expression: "end up"}}},
+		{Text: "It ended up being fine.", Items: []ItemInput{{Expression: "end up"}}},
+	}}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	it, err := s.GetItemByExpression("en", "end up")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(it.Examples) != 3 {
+		t.Fatalf("examples = %d", len(it.Examples))
+	}
+	first := it.Examples[0]
+	// 删除主例句：顺延到下一条，原句无人引用则一并删除
+	if _, err := s.DeleteExampleByID(first.ID); err != nil {
+		t.Fatal(err)
+	}
+	it, _ = s.GetItemByExpression("en", "end up")
+	if len(it.Examples) != 2 || it.Sentence == nil || it.Sentence.ID == first.SentenceID {
+		t.Fatalf("after delete: examples=%d sentence=%+v", len(it.Examples), it.Sentence)
+	}
+	var n int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sentences WHERE id=?`, first.SentenceID).Scan(&n)
+	if n != 0 {
+		t.Fatalf("orphan sentence not removed")
+	}
+	for _, ex := range append([]Example(nil), it.Examples...) {
+		if _, err := s.DeleteExampleByID(ex.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	it, _ = s.GetItemByExpression("en", "end up")
+	if len(it.Examples) != 0 || it.Sentence != nil {
+		t.Fatalf("after delete all: examples=%d sentence=%+v", len(it.Examples), it.Sentence)
+	}
+
+	// 词条必须取自原句的校验
+	cases := []struct {
+		sentence, expr string
+		ok             bool
+	}{
+		{"He ended up paying the bill.", "end up", true},
+		{"He ended up paying the bill.", "pay the bill", true},
+		{"She's as stubborn as a mule.", "as ... as", true},
+		{"I'd rather you didn't smoke.", "would rather sb did", true},
+		{"The government approved a $50bn bailout.", "bailout", true},
+		{"The government approved a $50bn bailout.", "bail out", true},
+		{"He ended up paying the bill.", "pay off the loan", false},
+		{"The government approved a bailout.", "stem cell", false},
+		{"", "anything", false},
+	}
+	for _, c := range cases {
+		if got := ExtractedFrom(c.sentence, c.expr); got != c.ok {
+			t.Errorf("ExtractedFrom(%q, %q) = %v, want %v (miss=%v)", c.sentence, c.expr, got, c.ok, NotExtracted(c.sentence, c.expr))
+		}
 	}
 }

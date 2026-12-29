@@ -44,10 +44,14 @@ const usage = `wordbox %s — 本地词汇库 + 遗忘曲线复习
 
   serve      启动 Web 应用            --port 7610（0 = 随机） --host 127.0.0.1 --addr host:port  --db <path>  --no-open
   add        写入词条（JSON 来自文件或 stdin）  wordbox add - <<'EOF' ... EOF
+             {"sentences": [{"text": 原句, "translation": 译文, "items": [只从这句里提取的词条]}]}
+             --strict 表达在原句里找不到就拒绝（默认只警告）
   due        查看今日任务
   list       浏览词库                 --q 关键词 --type word|phrase|pattern --status new|learning|mastered
   prefs      查看 / 更新记录偏好       wordbox prefs  |  wordbox prefs set --difficulty "考研" --max 4 --note "..."
   master     标记已掌握               wordbox master bailout  [--undo]
+  example    查看 / 删除例句           wordbox example list bailout  |  wordbox example rm bailout --n 2 | --all
+  rm         删除词条                 wordbox rm bailout
   export     导出                     --format json|csv  -o 文件
   import     导入                     wordbox import data.json
   skill      安装 AI skill            wordbox skill install [--scope workspace|global|ask] [--dir 目录] [--bin 路径] [--db 路径]
@@ -79,6 +83,10 @@ func main() {
 		prefsCmd(args)
 	case "master", "mastered":
 		masterCmd(args)
+	case "example", "examples":
+		exampleCmd(args)
+	case "rm", "delete", "del":
+		rmCmd(args)
 	case "export":
 		exportCmd(args)
 	case "import":
@@ -88,7 +96,7 @@ func main() {
 	case "db":
 		fs := newFS("db")
 		db := fs.String("db", store.DefaultDBPath(), "数据库路径")
-		fs.Parse(args)
+		parseAny(fs, args)
 		fmt.Println(*db)
 	case "version", "-v", "--version", "-version":
 		fmt.Println("wordbox", version)
@@ -104,6 +112,40 @@ func newFS(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	return fs
+}
+
+// parseAny 解析 flag，但允许 flag 写在位置参数之后（wordbox example rm "end up" --n 1）。
+func parseAny(fs *flag.FlagSet, args []string) {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if len(a) > 1 && a[0] == '-' {
+			name := strings.TrimLeft(a, "-")
+			if strings.Contains(name, "=") {
+				flags = append(flags, a)
+				continue
+			}
+			if f := fs.Lookup(name); f != nil {
+				if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+					flags = append(flags, a)
+					continue
+				}
+			}
+			if i+1 < len(args) {
+				flags = append(flags, a, args[i+1])
+				i++
+			} else {
+				flags = append(flags, a)
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	_ = fs.Parse(append(append(flags, "--"), pos...))
 }
 
 func fatal(err error) {
@@ -139,7 +181,7 @@ func serveCmd(args []string) {
 	port := fs.Int("port", -1, "端口（默认取 WORDBOX_PORT，否则 7610）；0 = 随机空闲端口")
 	db := fs.String("db", store.DefaultDBPath(), "数据库路径")
 	noOpen := fs.Bool("no-open", os.Getenv("WORDBOX_NO_OPEN") != "", "不自动打开浏览器")
-	fs.Parse(args)
+	parseAny(fs, args)
 
 	listenHost, listenPort := resolveListen(*addr, *host, *port)
 	ln, err := net.Listen("tcp", net.JoinHostPort(listenHost, listenPort))
@@ -215,7 +257,9 @@ func addCmd(args []string) {
 	fs := newFS("add")
 	db := fs.String("db", store.DefaultDBPath(), "数据库路径")
 	asJSON := fs.Bool("json", false, "以 JSON 输出结果")
-	fs.Parse(args)
+	strict := fs.Bool("strict", false, "表达在原句中找不到时直接拒绝（默认只警告）")
+	noCheck := fs.Bool("no-check", false, "跳过\"表达取自原句\"校验")
+	parseAny(fs, args)
 
 	var data []byte
 	var err error
@@ -234,11 +278,11 @@ func addCmd(args []string) {
 	if err := json.Unmarshal(data, &p); err != nil {
 		fatal(fmt.Errorf("JSON 解析失败: %w", err))
 	}
-	if p.Sentence != nil && strings.TrimSpace(p.Sentence.Text) == "" {
-		p.Sentence = nil
+	total := 0
+	for _, pk := range p.Sentences {
+		total += len(pk.Items)
 	}
-	st := openStore(*db)
-	if len(p.Items) == 0 {
+	if total == 0 {
 		if *asJSON {
 			fmt.Println(`{"sentence_id":0,"added":[],"merged":[],"entries":[]}`)
 		} else {
@@ -246,6 +290,36 @@ func addCmd(args []string) {
 		}
 		return
 	}
+	// 校验：每个表达都要能在它所在的那句话里找到
+	var warnings []string
+	for _, pk := range p.Sentences {
+		for _, in := range pk.Items {
+			if *noCheck || strings.TrimSpace(pk.Text) == "" {
+				continue
+			}
+			if miss := store.NotExtracted(pk.Text, in.Expression); len(miss) > 0 {
+				warnings = append(warnings, fmt.Sprintf("%s  ←  %s", in.Expression, pk.Text))
+			}
+		}
+	}
+	if len(warnings) > 0 {
+		head := "⚠ 以下表达在原句里找不到——items 必须取自所在的 sentence.text："
+		if *strict {
+			fmt.Fprintln(os.Stderr, head)
+			for _, w := range warnings {
+				fmt.Fprintf(os.Stderr, "  ✗ %s\n", w)
+			}
+			os.Exit(1)
+		}
+		if !*asJSON {
+			fmt.Println(head)
+			for _, w := range warnings {
+				fmt.Printf("  ✗ %s\n", w)
+			}
+			fmt.Println("  （取错了就改正后重新 add；只是词形变化可忽略）")
+		}
+	}
+	st := openStore(*db)
 	settings, err := st.GetSettings()
 	if err != nil {
 		fatal(err)
@@ -254,6 +328,7 @@ func addCmd(args []string) {
 	if err != nil {
 		fatal(err)
 	}
+	res.Warnings = warnings
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -278,10 +353,92 @@ func addCmd(args []string) {
 	}
 }
 
+// rmCmd 删除词条：wordbox rm <表达>...
+func rmCmd(args []string) {
+	fs := newFS("rm")
+	db := fs.String("db", store.DefaultDBPath(), "数据库路径")
+	lang := fs.String("lang", "en", "语言")
+	parseAny(fs, args)
+	if fs.NArg() == 0 {
+		fatal(fmt.Errorf("请提供要删除的表达，多个用空格分隔"))
+	}
+	st := openStore(*db)
+	for _, expr := range fs.Args() {
+		it, err := st.GetItemByExpression(*lang, expr)
+		if err != nil {
+			fmt.Printf("  ? %s（词库中没有）\n", expr)
+			continue
+		}
+		if err := st.DeleteItem(it.ID); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("  🗑 已删除 #%d %s\n", it.ID, it.Expression)
+	}
+}
+
+// exampleCmd 管理某词条的例句：wordbox example list <表达> | wordbox example rm <表达> --n 2 | --all
+func exampleCmd(args []string) {
+	if len(args) == 0 {
+		fatal(fmt.Errorf("用法: wordbox example list <表达>  |  wordbox example rm <表达> --n 序号 | --all"))
+	}
+	sub, args := args[0], args[1:]
+	fs := newFS("example " + sub)
+	db := fs.String("db", store.DefaultDBPath(), "数据库路径")
+	lang := fs.String("lang", "en", "语言")
+	n := fs.Int("n", 0, "要删除的例句序号（从 1 起，按 list 顺序）")
+	all := fs.Bool("all", false, "删除全部例句")
+	parseAny(fs, args)
+	if fs.NArg() == 0 {
+		fatal(fmt.Errorf("请提供表达"))
+	}
+	st := openStore(*db)
+	for _, expr := range fs.Args() {
+		it, err := st.GetItemByExpression(*lang, expr)
+		if err != nil {
+			fmt.Printf("  ? %s（词库中没有）\n", expr)
+			continue
+		}
+		switch sub {
+		case "list", "ls":
+			fmt.Printf("%s（%d 条例句）\n", it.Expression, len(it.Examples))
+			for i, ex := range it.Examples {
+				fmt.Printf("  %d. %s\n", i+1, ex.Text)
+				if ex.Translation != "" {
+					fmt.Printf("     %s\n", ex.Translation)
+				}
+			}
+		case "rm", "remove", "delete", "del":
+			switch {
+			case *all:
+				for _, ex := range append([]store.Example(nil), it.Examples...) {
+					if _, err := st.DeleteExampleByID(ex.ID); err != nil {
+						fatal(err)
+					}
+				}
+				fmt.Printf("  🗑 %s 已删除全部 %d 条例句\n", it.Expression, len(it.Examples))
+			case *n >= 1 && *n <= len(it.Examples):
+				ex := it.Examples[*n-1]
+				if _, err := st.DeleteExampleByID(ex.ID); err != nil {
+					fatal(err)
+				}
+				fmt.Printf("  🗑 %s 已删除例句: %s\n", it.Expression, ex.Text)
+			default:
+				fmt.Printf("  ? %s 有 %d 条例句，请用 --n 指定序号：\n", it.Expression, len(it.Examples))
+				for i, ex := range it.Examples {
+					fmt.Printf("      %d. %s\n", i+1, ex.Text)
+				}
+				os.Exit(2)
+			}
+		default:
+			fatal(fmt.Errorf("未知子命令 %q", sub))
+		}
+	}
+}
+
 func dueCmd(args []string) {
 	fs := newFS("due")
 	db := fs.String("db", store.DefaultDBPath(), "数据库路径")
-	fs.Parse(args)
+	parseAny(fs, args)
 	st := openStore(*db)
 	settings, err := st.GetSettings()
 	if err != nil {
@@ -306,7 +463,7 @@ func dueCmd(args []string) {
 func statsCmd(args []string) {
 	fs := newFS("stats")
 	db := fs.String("db", store.DefaultDBPath(), "数据库路径")
-	fs.Parse(args)
+	parseAny(fs, args)
 	st := openStore(*db)
 	settings, _ := st.GetSettings()
 	out, err := st.Stats(settings, st.Today())
@@ -327,7 +484,7 @@ func listCmd(args []string) {
 	status := fs.String("status", "all", "new|learning|mastered|all")
 	sortBy := fs.String("sort", "created", "created|updated|due|expression|ease|interval")
 	limit := fs.Int("limit", 100, "数量")
-	fs.Parse(args)
+	parseAny(fs, args)
 	st := openStore(*db)
 	items, total, err := st.ListItems(store.ItemFilter{Q: *q, Type: *typ, Status: *status, Sort: *sortBy, Limit: *limit})
 	if err != nil {
@@ -432,7 +589,7 @@ func prefsCmd(args []string) {
 		fs := newFS("prefs")
 		db := fs.String("db", store.DefaultDBPath(), "数据库路径")
 		asJSON := fs.Bool("json", false, "以 JSON 输出")
-		fs.Parse(args)
+		parseAny(fs, args)
 		st := openStore(*db)
 		p, err := st.GetPreferences()
 		if err != nil {
@@ -450,7 +607,7 @@ func prefsCmd(args []string) {
 	case "note":
 		fs := newFS("prefs note")
 		db := fs.String("db", store.DefaultDBPath(), "数据库路径")
-		fs.Parse(args)
+		parseAny(fs, args)
 		text := strings.Join(fs.Args(), " ")
 		if strings.TrimSpace(text) == "" {
 			fatal(fmt.Errorf("请提供备注内容"))
@@ -488,7 +645,7 @@ func prefsSet(args []string) {
 	note := fs.String("note", "", "追加一条备注（用户原话或概括）")
 	onboarded := fs.Bool("onboarded", false, "标记已引导过用户")
 	asJSON := fs.String("json", "", "用 JSON 补丁更新，如 '{\"difficulty\":\"考研\"}'")
-	fs.Parse(args)
+	parseAny(fs, args)
 
 	st := openStore(*db)
 	p, err := st.GetPreferences()
@@ -648,7 +805,7 @@ func masterCmd(args []string) {
 	db := fs.String("db", store.DefaultDBPath(), "数据库路径")
 	lang := fs.String("lang", "en", "语言")
 	undo := fs.Bool("undo", false, "撤销：恢复为学习中")
-	fs.Parse(args)
+	parseAny(fs, args)
 	if fs.NArg() == 0 {
 		fatal(fmt.Errorf("请提供要标记的表达，多个用空格分隔"))
 	}
@@ -687,7 +844,7 @@ func exportCmd(args []string) {
 	db := fs.String("db", store.DefaultDBPath(), "数据库路径")
 	format := fs.String("format", "json", "json|csv")
 	out := fs.String("o", "", "输出文件（默认 stdout）")
-	fs.Parse(args)
+	parseAny(fs, args)
 	st := openStore(*db)
 	var w io.Writer = os.Stdout
 	if *out != "" {
@@ -722,7 +879,7 @@ func exportCmd(args []string) {
 func importCmd(args []string) {
 	fs := newFS("import")
 	db := fs.String("db", store.DefaultDBPath(), "数据库路径")
-	fs.Parse(args)
+	parseAny(fs, args)
 	if fs.NArg() == 0 {
 		fatal(fmt.Errorf("请指定要导入的 JSON 文件"))
 	}

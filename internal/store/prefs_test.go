@@ -60,7 +60,7 @@ func TestPreferencesLifecycle(t *testing.T) {
 
 func TestMarkMastered(t *testing.T) {
 	s := openTest(t)
-	res, _ := s.AddPayload(Payload{Items: []ItemInput{{Expression: "alpha", Meaning: "n. 阿尔法"}}}, cfg())
+	res, _ := s.AddPayload(Payload{Sentences: []SentencePack{{Items: []ItemInput{{Expression: "alpha", Meaning: "n. 阿尔法"}}}}}, cfg())
 	id := res.Entries[0].ID
 
 	action, _, err := s.MarkMastered("en", "Alpha")
@@ -85,7 +85,7 @@ func TestMarkMastered(t *testing.T) {
 	if known == nil || known.ID != newID || string(known.Status) != "mastered" {
 		t.Fatalf("created item = %+v", known)
 	}
-	s.AddPayload(Payload{Items: []ItemInput{{Expression: "well-known", Meaning: "adj. 众所周知的"}}}, cfg())
+	s.AddPayload(Payload{Sentences: []SentencePack{{Items: []ItemInput{{Expression: "well-known", Meaning: "adj. 众所周知的"}}}}}, cfg())
 	known, _ = s.GetItemByExpression("en", "well-known")
 	if string(known.Status) != "mastered" || known.Meaning != "adj. 众所周知的" {
 		t.Fatalf("merge should fill meaning but keep mastered: %+v", known)

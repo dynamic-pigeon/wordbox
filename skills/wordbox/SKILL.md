@@ -29,18 +29,34 @@ description: 翻译句子时顺手把值得学的单词、搭配、句式提取�
 ```bash
 "{{BIN}}" add --db "{{DB}}" - <<'EOF'
 {
-  "sentence": {"text": "用户的原句", "translation": "你的译文", "source": "出处，可省略"},
-  "items": [
-    {"type": "word",    "expression": "resilient", "meaning": "adj. 有韧性的；能迅速恢复的", "ipa": "/rɪˈzɪliənt/", "note": "句中形式：resilient", "tags": "心理"},
-    {"type": "phrase",  "expression": "bounce back", "meaning": "从挫折中恢复；反弹"},
-    {"type": "pattern", "expression": "It is not until ... that ...", "meaning": "直到……才……（强调句）"}
+  "sentences": [
+    {
+      "text": "用户的原句（原样照抄，不改写）",
+      "translation": "你的译文",
+      "source": "出处，可省略",
+      "items": [
+        {"type": "word",    "expression": "resilient", "meaning": "adj. 有韧性的；能迅速恢复的", "ipa": "/rɪˈzɪliənt/", "note": "句中形式：resilient", "tags": "心理"},
+        {"type": "phrase",  "expression": "bounce back", "meaning": "从挫折中恢复；反弹"},
+        {"type": "pattern", "expression": "It is not until ... that ...", "meaning": "直到……才……（强调句）"}
+      ]
+    },
+    {
+      "text": "段落里的第二句",
+      "translation": "译文",
+      "items": [
+        {"type": "phrase", "expression": "从这一句里提取的搭配", "meaning": "…"}
+      ]
+    }
   ]
 }
 EOF
 ```
 
-   - `sentence` 可省略（用户只让你记一个词时）；`source` 可省略。
+   - **`items` 嵌在它所属的句子里面**：每个 `items` 里的表达都必须**取自同一个对象的 `text`**（原形或句中的变形），不能来自别的句子，更不能是用户没给的词。一句话里没有值得记的，就给这个句子 `"items": []` 或不写这个句子。
+   - 用户给的是段落/文章 → `sentences` 数组里一句一个对象，各句的 `items` 各归各的；**不要**把所有词条堆到一个 `items` 里。
+   - 用户只让你记一个词、没有原句 → 可以只写一个没有 `text` 的对象：`"sentences": [{"items": [...]}]`；`source` 可省略。
    - `type` 只能是 `word` / `phrase` / `pattern`；`ipa` 只有 `word` 需要。
+   - 命令输出里若出现 `⚠ 以下表达在原句里找不到`，逐条核对：取错了句子就改正后重新 `add`（用 `rm` 删掉写错的）；只是词形变化（如 `be` ↔ `was`）被误判则可忽略。
 5. 根据命令输出，在回答**末尾**用一行简短汇报，不展开解释：
    - `📚 已收录 3 条：resilient · bounce back · It is not until … that …`
    - 有合并时：`📚 新增 2 条，1 条已在词库（已追加例句）：~ take ... into account`
@@ -62,6 +78,8 @@ EOF
 | "我对 X 感兴趣 / 多来点 X 类的" | `prefs set --add-topic X`（可重复） |
 | "别记 X 类的 / X 话题不要" | `prefs set --add-avoid X`（或 `--remove-topic X`） |
 | "以后都别自动记" / "以后自动记就行" | `prefs set --auto false` / `--auto true` |
+| "这个词的例句不对 / 删掉那条例句" | `"{{BIN}}" example list --db "{{DB}}" 表达` 看序号，再 `"{{BIN}}" example rm --db "{{DB}}" 表达 --n 序号` |
+| "这个词记错了 / 删掉这个词" | `"{{BIN}}" rm --db "{{DB}}" 表达` |
 | 其它值得记住的反馈 | `prefs set --note "用户原话或概括"` |
 
 - `--note` 用来存还不能归纳成规律的反馈。当同类反馈出现两次以上，再把它提炼成 `--difficulty` / `--avoid` / `--focus` 等字段。
@@ -84,10 +102,11 @@ EOF
 
 - **不要**把偏好写进本文件或任何文件；偏好只能通过 `prefs set` 存进词库。用户让你"记住这个偏好"时，用命令，不要改文件。
 - **不要**在同一个 payload 里重复同一表达。不同句子里的同一表达可以再次提交，CLI 会自动合并并追加例句。
-- `sentence.text` 必须是用户给出的原句，**不得编造**。长段落只截取包含该表达的那一句。
+- 每个 `sentences[i].text` 必须是用户给出的原句，**不得编造**。
+- **`sentences[i].items` 只能包含在 `sentences[i].text` 里出现的表达**。提交前逐条自检：这个表达（或它的变形）真的在这句里吗？不在就挪到它所在的句子，或者不记。
 - `expression` 一律按 `references/extraction-rules.md` 规定的形式：单词原形 / 搭配基础形式 / 句式用 `...` 占位。
 - 命令失败（路径不存在、JSON 非法）→ 修正后重试一次；仍失败则明确告诉用户"词库写入失败：<原因>"，**不要静默忽略**。
-- 只使用 `add` / `due` / `list` / `prefs` / `master`；**绝不**直接打开或修改数据库文件，也不执行 `export` / `import`，除非用户要求。
+- 只使用 `add` / `due` / `list` / `prefs` / `master` / `example` / `rm`；**绝不**直接打开或修改数据库文件，也不执行 `export` / `import`，除非用户要求。
 - 记录是副业：用户明显急着要翻译结果时，先给翻译，再记录。
 
 ## 相关命令
@@ -95,6 +114,9 @@ EOF
 ```bash
 "{{BIN}}" due --db "{{DB}}"                       # 今日待复习 / 新词
 "{{BIN}}" list --db "{{DB}}" --q 关键词             # 查词库里是否已收录
+"{{BIN}}" example list --db "{{DB}}" bailout       # 某词条的例句
+"{{BIN}}" example rm --db "{{DB}}" bailout --n 2   # 删除第 2 条例句（--all 删全部）
+"{{BIN}}" rm --db "{{DB}}" bailout                # 删除词条
 "{{BIN}}" serve --db "{{DB}}"                    # 启动复习用 Web 应用，地址以命令输出为准（可用 --port 指定端口）
 ```
 

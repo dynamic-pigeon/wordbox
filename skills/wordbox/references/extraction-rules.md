@@ -12,6 +12,29 @@
 - 优先级：**地道搭配 / 句式 > 生词**。用户往往认识每个词却写不出这个句子，这类表达最有价值。
 - 同一个 payload 内不要重复；同一表达在不同句子里再次出现时可以再次提交（CLI 会合并并追加例句），但基础词不要反复提交。
 
+## 1.5 词条必须取自它所在的那句话
+
+写入时 `items` 嵌在 `sentences[i]` 里面，**每个表达都必须能在这一句的 `text` 里找到**（原形或句中的变形）。这是硬约束，CLI 会校验，找不到时打出 `⚠`（`--strict` 直接拒绝）。
+
+- 用户给一段话 → 一句一个对象，各句的 `items` 各归各的。第 2 句里的搭配不能写进第 1 句的 `items`。
+- 不要把整段里所有词条堆进一个 `items`，也不要为了"凑数"从译文或自己的联想里挑词。
+- 没有原句、用户只让记一个词 → 该对象不写 `text`，只放 `items`。
+- 表达在句中以变形出现（`ended up` ↔ `end up`、`was` ↔ `be`）是允许的，按下面「表达形式」写基础形式。
+
+示例（两句话，各提各的）：
+
+```json
+{"sentences": [
+  {"text": "He ended up paying the bill.", "translation": "他最后付了账。", "items": [
+    {"type": "phrase", "expression": "end up", "meaning": "最终（做某事）"},
+    {"type": "word",   "expression": "bill", "meaning": "n. 账单"}]},
+  {"text": "She's as stubborn as a mule.", "translation": "她倔得像头骡子。", "items": [
+    {"type": "pattern", "expression": "as ... as", "meaning": "像……一样……"}]}
+]}
+```
+
+反例：把 `foot the bill` 写进第 1 句的 `items`（句里根本没有）→ CLI 警告 `✗ foot the bill ← He ended up paying the bill.`，应改正后重新提交。
+
 ## 2. 三种类型
 
 | type | 含义 | 例 |
@@ -45,18 +68,20 @@
 ### tags
 - 话题标签，逗号分隔，0~3 个，如 `心理, 商业`。用于词库筛选。
 
-### sentence
-- `text`：用户的原句（必须真实出现过）；长段落截取含该表达的那一句。
-- `translation`：你给出的译文。
+### sentences[i]（句子）
+- `text`：用户的原句，原样照抄（必须真实出现过）；长段落按句拆开，每句一个对象。
+- `translation`：你给出的这一句的译文。
 - `source`：书名 / 文章名 / 链接标题，不知道就省略。
+- `items`：**只从这一句里**提取的词条，数组；没有值得记的就 `[]`。
 
 ## 4. 提交前自查
 
-1. `expression` 与原句能对应上，变形已在 `note` 里说明。
-2. `meaning` 只解释句中义项。
-3. `pattern` 是真正可迁移的结构，不是把整句照抄。
-4. JSON 合法（引号、逗号、转义），用 `<<'EOF'` heredoc 传入，不要用中文引号。
-5. 数量在 0~8 条之间。
+1. **每条 `expression` 都能在它所在那个对象的 `text` 里找到**（或其变形）；不是的话，挪到正确的句子或不记。
+2. `expression` 按规定形式书写，变形已在 `note` 里说明。
+3. `meaning` 只解释句中义项。
+4. `pattern` 是真正可迁移的结构，不是把整句照抄。
+5. JSON 合法（引号、逗号、转义），用 `<<'EOF'` heredoc 传入，不要用中文引号。
+6. 每句数量在 0~8 条之间。
 
 ## 5. 示例
 
@@ -64,16 +89,18 @@
 
 ```json
 {
-  "sentence": {
-    "text": "It was not until the company had exhausted every other option that it reluctantly turned to the government for a bailout.",
-    "translation": "直到公司用尽了其他所有办法，它才不情愿地向政府寻求纾困。"
-  },
-  "items": [
-    {"type": "pattern", "expression": "It is not until ... that ...", "meaning": "句型：直到……才……（强调句，可换时态）", "note": "强调 until 引导的时间状语；that 后用正常语序，不倒装", "tags": "写作"},
-    {"type": "phrase", "expression": "turn to sb/sth for sth", "meaning": "向……寻求……", "note": "句中形式：turned to the government for a bailout", "tags": "商业"},
-    {"type": "phrase", "expression": "exhaust every other option", "meaning": "用尽其他一切办法", "tags": "商业"},
-    {"type": "word", "expression": "bailout", "meaning": "n. （政府对企业的）紧急纾困；a bailout of sb/sth", "ipa": "/ˈbeɪlaʊt/", "tags": "商业, 金融"},
-    {"type": "word", "expression": "reluctantly", "meaning": "adv. 不情愿地；勉强地", "ipa": "/rɪˈlʌktəntli/"}
+  "sentences": [
+    {
+      "text": "It was not until the company had exhausted every other option that it reluctantly turned to the government for a bailout.",
+      "translation": "直到公司用尽了其他所有办法，它才不情愿地向政府寻求纾困。",
+      "items": [
+        {"type": "pattern", "expression": "It is not until ... that ...", "meaning": "句型：直到……才……（强调句，可换时态）", "note": "强调 until 引导的时间状语；that 后用正常语序，不倒装", "tags": "写作"},
+        {"type": "phrase", "expression": "turn to sb/sth for sth", "meaning": "向……寻求……", "note": "句中形式：turned to the government for a bailout", "tags": "商业"},
+        {"type": "phrase", "expression": "exhaust every other option", "meaning": "用尽其他一切办法", "tags": "商业"},
+        {"type": "word", "expression": "bailout", "meaning": "n. （政府对企业的）紧急纾困；a bailout of sb/sth", "ipa": "/ˈbeɪlaʊt/", "tags": "商业, 金融"},
+        {"type": "word", "expression": "reluctantly", "meaning": "adv. 不情愿地；勉强地", "ipa": "/rɪˈlʌktəntli/"}
+      ]
+    }
   ]
 }
 ```

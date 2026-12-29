@@ -12,6 +12,8 @@ interface UndoEntry {
   grade: Grade
   requeued: boolean
   itemId: number
+  /** 来自上次会话的最后一次评价（重新打开后仍可撤销） */
+  persisted?: boolean
 }
 
 const REQUEUE_GAP = 3
@@ -23,6 +25,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
   const [counts, setCounts] = useState<Record<Grade, number>>({ know: 0, fuzzy: 0, unknown: 0 })
+  const [today, setToday] = useState({ done: 0 })
   const [undo, setUndo] = useState<UndoEntry[]>([])
   const [busy, setBusy] = useState(false)
   const [autoSpeak, setAutoSpeak] = useLocalStorage<boolean>('wordbox.autospeak', true)
@@ -37,8 +40,15 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
       setQueue(s.items)
       setIdx(0)
       setPhase('ask')
-      setCounts({ know: 0, fuzzy: 0, unknown: 0 })
-      setUndo([])
+      // 进度从数据库里今天的记录恢复：重开后继续上次的位置
+      const grades = { know: s.grades?.know ?? 0, fuzzy: s.grades?.fuzzy ?? 0, unknown: s.grades?.unknown ?? 0 }
+      setCounts(grades)
+      setToday({ done: s.done ?? 0 })
+      setUndo(
+        s.last_log
+          ? [{ logId: s.last_log.id, grade: s.last_log.grade, requeued: s.last_log.grade === 'unknown', itemId: s.last_log.item_id, persisted: true }]
+          : [],
+      )
     } catch (e) {
       setErr((e as Error).message)
     } finally {
@@ -87,10 +97,17 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
 
   const undoLast = useCallback(async () => {
     const last = undo[undo.length - 1]
-    if (!last || busy || idxRef.current === 0) return
+    if (!last || busy) return
+    const atStart = idxRef.current === 0
+    if (atStart && !last.persisted) return
     setBusy(true)
     try {
       await api.post('/api/review/undo', { id: last.logId })
+      if (atStart) {
+        // 撤销的是上次会话的最后一次评价：被撤销的词会重新回到队列，整体重新拉取
+        await load()
+        return
+      }
       setQueue((q) => {
         let nq = q.slice()
         if (last.requeued) {
@@ -108,7 +125,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
     } finally {
       setBusy(false)
     }
-  }, [undo, busy])
+  }, [undo, busy, load])
 
   const masterCurrent = useCallback(async () => {
     if (!current || busy) return
@@ -164,7 +181,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
           <Icon name="check" size={36} />
         </ProgressRing>
         <h1>{learned === 0 ? '今天没有任务' : '今日任务完成'}</h1>
-        <p>{learned === 0 ? '词库里没有待复习的内容，新词也会按每日上限出现。去读点东西，让 AI 帮你记录吧。' : `本次评价 ${learned} 次。明天记得回来看看，遗忘曲线在等你。`}</p>
+        <p>{learned === 0 ? '词库里没有待复习的内容，新词也会按每日上限出现。去读点东西，让 AI 帮你记录吧。' : `今天评价 ${learned} 次。明天记得回来看看，遗忘曲线在等你。`}</p>
         {learned > 0 && (
           <div className="grade-summary">
             <div className="gs k">
@@ -193,7 +210,10 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
     )
   }
 
-  const progress = queue.length === 0 ? 0 : (idx / queue.length) * 100
+  // x / y 中的 x 包含今天已作答的次数，重新打开不会归零
+  const pos = today.done + idx
+  const total = today.done + queue.length
+  const progress = total === 0 ? 0 : (pos / total) * 100
 
   return (
     <>
@@ -201,11 +221,11 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
         <button className="icon-btn plain" onClick={() => navigate('/')} aria-label="退出学习" type="button">
           <Icon name="xmark" />
         </button>
-        <div className="study-progress" aria-label={`进度 ${idx}/${queue.length}`}>
+        <div className="study-progress" aria-label={`进度 ${pos}/${total}`}>
           <div style={{ width: `${progress}%` }} />
         </div>
         <span className="study-count">
-          {idx} / {queue.length}
+          {pos} / {total}
         </span>
         <button className="icon-btn plain" onClick={() => void undoLast()} disabled={undo.length === 0} aria-label="撤销上一次评价" type="button">
           <Icon name="undo" />
@@ -270,7 +290,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
             ))}
           </div>
           <div className="study-foot">
-            <span className="study-stats">
+            <span className="study-stats" title="今天的累计">
               <b className="g-k">{counts.know}</b> 认识 · <b className="g-f">{counts.fuzzy}</b> 模糊 · <b className="g-u">{counts.unknown}</b> 不认识
             </span>
             <button className="btn btn-link small" onClick={() => void masterCurrent()} disabled={busy} type="button">
