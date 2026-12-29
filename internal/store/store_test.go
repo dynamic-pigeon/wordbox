@@ -442,6 +442,24 @@ func TestDeleteExampleAndExtractedFrom(t *testing.T) {
 		t.Fatalf("after delete all: examples=%d sentence=%+v", len(it.Examples), it.Sentence)
 	}
 
+	// match（句中实际形式）落到 examples，并作为主例句的 sentence_match 返回
+	if _, err := s.AddPayload(Payload{Sentences: []SentencePack{
+		{Text: "The government took inflation into account.", Items: []ItemInput{{Expression: "take ... into account", Match: "took ... into account"}}},
+	}}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	it, err = s.GetItemByExpression("en", "take ... into account")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it.SentenceMatch != "took ... into account" || len(it.Examples) != 1 || it.Examples[0].Match != "took ... into account" {
+		t.Fatalf("match not persisted: sentence_match=%q examples=%+v", it.SentenceMatch, it.Examples)
+	}
+	ex, err := s.Export()
+	if err != nil || len(ex.Examples) == 0 || ex.Examples[len(ex.Examples)-1].Match != "took ... into account" {
+		t.Fatalf("export lost match: %v %+v", err, ex)
+	}
+
 	// 词条必须取自原句的校验
 	cases := []struct {
 		sentence, expr string

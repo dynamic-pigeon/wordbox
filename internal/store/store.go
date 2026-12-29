@@ -121,6 +121,7 @@ var schema = []string{
 		item_id     INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
 		sentence_id INTEGER NOT NULL REFERENCES sentences(id) ON DELETE CASCADE,
 		created_at  TEXT NOT NULL,
+		match       TEXT NOT NULL DEFAULT '',
 		UNIQUE (item_id, sentence_id)
 	)`,
 	`CREATE TABLE IF NOT EXISTS review_log (
@@ -150,6 +151,14 @@ func (s *Store) migrate() error {
 	for _, q := range schema {
 		if _, err := s.db.Exec(q); err != nil {
 			return fmt.Errorf("migrate: %w", err)
+		}
+	}
+	// 旧库升级：examples.match
+	var col int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('examples') WHERE name='match'`).Scan(&col)
+	if col == 0 {
+		if _, err := s.db.Exec(`ALTER TABLE examples ADD COLUMN match TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("migrate examples.match: %w", err)
 		}
 	}
 	raw, _ := json.Marshal(DefaultSettings())
@@ -249,30 +258,32 @@ type Example struct {
 	Text        string `json:"text"`
 	Translation string `json:"translation,omitempty"`
 	Source      string `json:"source,omitempty"`
+	Match       string `json:"match,omitempty"` // 表达在这句里的实际形式（与 expression 不同时才有）
 }
 
 // Item 一个词条（单词 / 搭配 / 句式）。
 type Item struct {
-	ID           int64        `json:"id"`
-	Language     string       `json:"language"`
-	Type         string       `json:"type"`
-	Expression   string       `json:"expression"`
-	Meaning      string       `json:"meaning"`
-	IPA          string       `json:"ipa,omitempty"`
-	Note         string       `json:"note,omitempty"`
-	Tags         string       `json:"tags,omitempty"`
-	Status       sched.Status `json:"status"`
-	Ease         float64      `json:"ease"`
-	Interval     int          `json:"interval"`
-	Repetitions  int          `json:"repetitions"`
-	Lapses       int          `json:"lapses"`
-	Due          string       `json:"due,omitempty"`
-	LastReviewed string       `json:"last_reviewed,omitempty"`
-	ReviewCount  int          `json:"review_count"`
-	Sentence     *Sentence    `json:"sentence,omitempty"`
-	Examples     []Example    `json:"examples,omitempty"`
-	CreatedAt    string       `json:"created_at"`
-	UpdatedAt    string       `json:"updated_at"`
+	ID            int64        `json:"id"`
+	Language      string       `json:"language"`
+	Type          string       `json:"type"`
+	Expression    string       `json:"expression"`
+	Meaning       string       `json:"meaning"`
+	IPA           string       `json:"ipa,omitempty"`
+	Note          string       `json:"note,omitempty"`
+	Tags          string       `json:"tags,omitempty"`
+	Status        sched.Status `json:"status"`
+	Ease          float64      `json:"ease"`
+	Interval      int          `json:"interval"`
+	Repetitions   int          `json:"repetitions"`
+	Lapses        int          `json:"lapses"`
+	Due           string       `json:"due,omitempty"`
+	LastReviewed  string       `json:"last_reviewed,omitempty"`
+	ReviewCount   int          `json:"review_count"`
+	Sentence      *Sentence    `json:"sentence,omitempty"`
+	Examples      []Example    `json:"examples,omitempty"`
+	CreatedAt     string       `json:"created_at"`
+	UpdatedAt     string       `json:"updated_at"`
+	SentenceMatch string       `json:"sentence_match,omitempty"` // 表达在主例句里的实际形式
 }
 
 // State 返回词条的排程状态。
@@ -289,6 +300,8 @@ type ItemInput struct {
 	IPA        string `json:"ipa,omitempty"`
 	Note       string `json:"note,omitempty"`
 	Tags       string `json:"tags,omitempty"`
+	Match      string `json:"match,omitempty"` // 句中实际形式；校验与高亮都以它为准
+	Force      bool   `json:"force,omitempty"` // 有把握时跳过"取自原句"校验
 }
 
 // SentencePack 一句话，以及**从这句话里**提取的词条。
@@ -310,6 +323,7 @@ type Payload struct {
 type AddResult struct {
 	SentenceID int64      `json:"sentence_id"`
 	Warnings   []string   `json:"warnings,omitempty"`
+	Forced     []string   `json:"forced,omitempty"` // 跳过校验直接写入的表达
 	Added      []string   `json:"added"`
 	Merged     []string   `json:"merged"`
 	Items      []Item     `json:"items"`
@@ -366,25 +380,28 @@ func NormalizeType(t string) string {
 const itemCols = `i.id, i.language, i.type, i.expression, i.meaning, i.ipa, i.note, i.tags,
 	i.status, i.ease, i.interval, i.repetitions, i.lapses, i.due, i.last_reviewed, i.review_count,
 	i.created_at, i.updated_at,
-	s.id, s.text, s.translation, s.source, s.created_at`
+	s.id, s.text, s.translation, s.source, s.created_at,
+	em.match`
 
-const itemFrom = ` FROM items i LEFT JOIN sentences s ON s.id = i.sentence_id `
+const itemFrom = ` FROM items i LEFT JOIN sentences s ON s.id = i.sentence_id
+	LEFT JOIN examples em ON em.item_id = i.id AND em.sentence_id = i.sentence_id `
 
 func scanItem(row interface{ Scan(dest ...any) error }) (*Item, error) {
 	var it Item
 	var sid sql.NullInt64
-	var stext, strans, ssrc, screated sql.NullString
+	var stext, strans, ssrc, screated, smatch sql.NullString
 	err := row.Scan(
 		&it.ID, &it.Language, &it.Type, &it.Expression, &it.Meaning, &it.IPA, &it.Note, &it.Tags,
 		&it.Status, &it.Ease, &it.Interval, &it.Repetitions, &it.Lapses, &it.Due, &it.LastReviewed, &it.ReviewCount,
 		&it.CreatedAt, &it.UpdatedAt,
-		&sid, &stext, &strans, &ssrc, &screated,
+		&sid, &stext, &strans, &ssrc, &screated, &smatch,
 	)
 	if err != nil {
 		return nil, err
 	}
 	if sid.Valid {
 		it.Sentence = &Sentence{ID: sid.Int64, Text: stext.String, Translation: strans.String, Source: ssrc.String, CreatedAt: screated.String}
+		it.SentenceMatch = smatch.String
 	}
 	return &it, nil
 }
@@ -420,7 +437,7 @@ func (s *Store) examples(ids []int64) ([]Example, error) {
 	for i, id := range ids {
 		args[i] = id
 	}
-	rows, err := s.db.Query(`SELECT e.id, e.item_id, e.sentence_id, s.text, s.translation, s.source
+	rows, err := s.db.Query(`SELECT e.id, e.item_id, e.sentence_id, s.text, s.translation, s.source, e.match
 		FROM examples e JOIN sentences s ON s.id = e.sentence_id
 		WHERE e.item_id IN (`+ph+`) ORDER BY e.id`, args...)
 	if err != nil {
@@ -429,10 +446,11 @@ func (s *Store) examples(ids []int64) ([]Example, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var e Example
-		var src sql.NullString
-		if err := rows.Scan(&e.ID, &e.ItemID, &e.SentenceID, &e.Text, &e.Translation, &src); err != nil {
+		var src, match sql.NullString
+		if err := rows.Scan(&e.ID, &e.ItemID, &e.SentenceID, &e.Text, &e.Translation, &src, &match); err != nil {
 			return nil, err
 		}
+		e.Match = match.String
 		e.Source = src.String
 		out = append(out, e)
 	}
@@ -468,6 +486,19 @@ func insertSentenceTx(tx *sql.Tx, in SentenceInput, now string) (int64, error) {
 		}
 	}
 	return id, nil
+}
+
+// linkExample 把句子挂到词条上；给了 match（句中实际形式）且尚未记录时写入。
+func linkExample(tx *sql.Tx, itemID, sentID int64, match, now string) error {
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO examples(item_id, sentence_id, created_at, match) VALUES (?,?,?,?)`, itemID, sentID, now, match); err != nil {
+		return err
+	}
+	if match != "" {
+		if _, err := tx.Exec(`UPDATE examples SET match=? WHERE item_id=? AND sentence_id=? AND match=''`, match, itemID, sentID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // AddPayload 写入一句或多句话，以及各自提取出的词条。已存在的词条会被合并（补充释义、追加例句）。
@@ -525,7 +556,7 @@ func (s *Store) AddPayload(p Payload, cfg sched.Config) (*AddResult, error) {
 				}
 				id, _ := r.LastInsertId()
 				if sentID > 0 {
-					if _, err := tx.Exec(`INSERT OR IGNORE INTO examples(item_id, sentence_id, created_at) VALUES (?,?,?)`, id, sentID, now); err != nil {
+					if err := linkExample(tx, id, sentID, in.Match, now); err != nil {
 						return nil, err
 					}
 				}
@@ -567,7 +598,7 @@ func (s *Store) AddPayload(p Payload, cfg sched.Config) (*AddResult, error) {
 				return nil, err
 			}
 			if sentID > 0 {
-				if _, err := tx.Exec(`INSERT OR IGNORE INTO examples(item_id, sentence_id, created_at) VALUES (?,?,?)`, it.ID, sentID, now); err != nil {
+				if err := linkExample(tx, it.ID, sentID, in.Match, now); err != nil {
 					return nil, err
 				}
 			}

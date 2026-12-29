@@ -54,8 +54,8 @@ export function ItemRow({ item, onClick }: { item: Item; onClick?: () => void })
 }
 
 /** 高亮表达式的文本 */
-export function Highlight({ text, expression }: { text: string; expression: string }) {
-  const parts = splitHighlight(text, expression)
+export function Highlight({ text, expression, match }: { text: string; expression: string; match?: string | null }) {
+  const parts = splitHighlight(text, expression, match)
   if (!parts) return <>{text}</>
   return (
     <>

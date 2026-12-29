@@ -268,7 +268,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
               {current.sentence && (
                 <div className="study-example">
                   <div>
-                    <Highlight text={current.sentence.text} expression={current.expression} />
+                    <Highlight text={current.sentence.text} expression={current.expression} match={current.sentence_match} />
                   </div>
                   {current.sentence.translation && <div className="tr">{current.sentence.translation}</div>}
                 </div>

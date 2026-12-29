@@ -621,14 +621,14 @@ func (s *Store) Export() (*Export, error) {
 	if ex.Items, err = s.queryItems(`ORDER BY i.id`); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT e.id, e.item_id, e.sentence_id, s.text, s.translation, s.source FROM examples e JOIN sentences s ON s.id=e.sentence_id ORDER BY e.id`)
+	rows, err := s.db.Query(`SELECT e.id, e.item_id, e.sentence_id, s.text, s.translation, s.source, e.match FROM examples e JOIN sentences s ON s.id=e.sentence_id ORDER BY e.id`)
 	if err != nil {
 		return nil, err
 	}
 	ex.Examples = []Example{}
 	for rows.Next() {
 		var e Example
-		if err := rows.Scan(&e.ID, &e.ItemID, &e.SentenceID, &e.Text, &e.Translation, &e.Source); err != nil {
+		if err := rows.Scan(&e.ID, &e.ItemID, &e.SentenceID, &e.Text, &e.Translation, &e.Source, &e.Match); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -757,7 +757,7 @@ func (s *Store) Import(ex *Export, cfg sched.Config) (added, merged int, err err
 		if !ok1 || !ok2 {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO examples(item_id, sentence_id, created_at) VALUES (?,?,?)`, iid, sid, now); err != nil {
+		if err := linkExample(tx, iid, sid, e.Match, now); err != nil {
 			return 0, 0, err
 		}
 	}

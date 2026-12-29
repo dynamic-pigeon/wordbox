@@ -45,7 +45,8 @@ const usage = `wordbox %s — 本地词汇库 + 遗忘曲线复习
   serve      启动 Web 应用            --port 7610（0 = 随机） --host 127.0.0.1 --addr host:port  --db <path>  --no-open
   add        写入词条（JSON 来自文件或 stdin）  wordbox add - <<'EOF' ... EOF
              {"sentences": [{"text": 原句, "translation": 译文, "items": [只从这句里提取的词条]}]}
-             --strict 表达在原句里找不到就拒绝（默认只警告）
+             item 可加 "match": "句中形式"（按它校验、用于高亮）；有把握可 "force": true 跳过校验
+             --strict 表达在原句里找不到就拒绝（默认只警告）  --force 全部跳过校验
   due        查看今日任务
   list       浏览词库                 --q 关键词 --type word|phrase|pattern --status new|learning|mastered
   prefs      查看 / 更新记录偏好       wordbox prefs  |  wordbox prefs set --difficulty "考研" --max 4 --note "..."
@@ -257,8 +258,9 @@ func addCmd(args []string) {
 	fs := newFS("add")
 	db := fs.String("db", store.DefaultDBPath(), "数据库路径")
 	asJSON := fs.Bool("json", false, "以 JSON 输出结果")
-	strict := fs.Bool("strict", false, "表达在原句中找不到时直接拒绝（默认只警告）")
-	noCheck := fs.Bool("no-check", false, "跳过\"表达取自原句\"校验")
+	strict := fs.Bool("strict", false, "表达在原句中找不到时直接拒绝（默认只警告）；item 里的 force 或 --force 可放行")
+	force := fs.Bool("force", false, "有把握时跳过\"表达取自原句\"校验，全部直接写入")
+	noCheck := fs.Bool("no-check", false, "跳过校验且不提示")
 	parseAny(fs, args)
 
 	var data []byte
@@ -290,15 +292,30 @@ func addCmd(args []string) {
 		}
 		return
 	}
-	// 校验：每个表达都要能在它所在的那句话里找到
-	var warnings []string
+	// 校验：每个表达都要能在它所在的那句话里找到。
+	// 给了 match 按 match 找；force / --force 的条目不校验。
+	var warnings, forced []string
 	for _, pk := range p.Sentences {
 		for _, in := range pk.Items {
-			if *noCheck || strings.TrimSpace(pk.Text) == "" {
+			if strings.TrimSpace(pk.Text) == "" {
 				continue
 			}
-			if miss := store.NotExtracted(pk.Text, in.Expression); len(miss) > 0 {
-				warnings = append(warnings, fmt.Sprintf("%s  ←  %s", in.Expression, pk.Text))
+			if in.Force || *force || *noCheck {
+				if !*noCheck {
+					forced = append(forced, in.Expression)
+				}
+				continue
+			}
+			needle := in.Expression
+			if in.Match != "" {
+				needle = in.Match
+			}
+			if miss := store.NotExtracted(pk.Text, needle); len(miss) > 0 {
+				w := fmt.Sprintf("%s  ←  %s", needle, pk.Text)
+				if in.Match != "" {
+					w = fmt.Sprintf("%s（match=%q 也不在句中）  ←  %s", in.Expression, in.Match, pk.Text)
+				}
+				warnings = append(warnings, w)
 			}
 		}
 	}
@@ -309,6 +326,7 @@ func addCmd(args []string) {
 			for _, w := range warnings {
 				fmt.Fprintf(os.Stderr, "  ✗ %s\n", w)
 			}
+			fmt.Fprintln(os.Stderr, "  确实来自这句（不规则变形等）→ 给该条目加 \"match\": \"句中形式\" 后重试；有把握也可 \"force\": true")
 			os.Exit(1)
 		}
 		if !*asJSON {
@@ -316,8 +334,11 @@ func addCmd(args []string) {
 			for _, w := range warnings {
 				fmt.Printf("  ✗ %s\n", w)
 			}
-			fmt.Println("  （取错了就改正后重新 add；只是词形变化可忽略）")
+			fmt.Println("  （取错了就改正后重新 add；确实来自这句只是变形，可加 \"match\" 或 \"force\": true）")
 		}
+	}
+	if len(forced) > 0 && !*asJSON {
+		fmt.Printf("⚡ 未校验直接写入（force）：%s\n", strings.Join(forced, " · "))
 	}
 	st := openStore(*db)
 	settings, err := st.GetSettings()
@@ -329,6 +350,7 @@ func addCmd(args []string) {
 		fatal(err)
 	}
 	res.Warnings = warnings
+	res.Forced = forced
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")

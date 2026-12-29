@@ -221,11 +221,11 @@ export function ItemSheet({ id, onClose, navigate }: { id: number; onClose: () =
           {(it.sentence || examples.length > 0) && (
             <div className="section">
               <div className="section-title">例句 · {examples.length || 1}</div>
-              {(examples.length ? examples : it.sentence ? [{ text: it.sentence.text, translation: it.sentence.translation, source: it.sentence.source }] : []).map((e, i) => (
+              {(examples.length ? examples : it.sentence ? [{ text: it.sentence.text, translation: it.sentence.translation, source: it.sentence.source, match: it.sentence_match }] : []).map((e, i) => (
                 <div key={i} className="study-example">
                   <div className="hstack wrap">
                     <span style={{ flex: 1 }}>
-                      <Highlight text={e.text} expression={it.expression} />
+                      <Highlight text={e.text} expression={it.expression} match={'match' in e ? e.match : undefined} />
                     </span>
                     <SpeakButton text={e.text} size={16} />
                     {'id' in e && (

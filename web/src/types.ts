@@ -25,6 +25,8 @@ export interface Example {
   text: string
   translation?: string
   source?: string
+  /** 表达在这句里的实际形式，与 expression 不同时才有 */
+  match?: string
 }
 
 export interface Item {
@@ -45,6 +47,8 @@ export interface Item {
   last_reviewed?: string
   review_count: number
   sentence?: Sentence | null
+  /** 表达在主例句里的实际形式（如 ended up ↔ end up），高亮用 */
+  sentence_match?: string
   examples?: Example[] | null
   created_at: string
   updated_at: string
