@@ -6,6 +6,10 @@
 
 ## 构建与启动
 
+一键构建（前端 → 编译 → 测试 → 安装 skill）：`./build.sh` 或 `pwsh ./build.ps1`（`-Scope global|none`、`-SkipWeb`、`-SkipTests`）。
+
+手动：
+
 ```bash
 cd web && npm install && npm run build && cd ..
 go build -o wordbox ./cmd/wordbox
