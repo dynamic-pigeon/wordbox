@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, exportUrl } from '../api'
 import type { ItemType, Preferences, SchedConfig, Settings as SettingsT } from '../types'
-import { downloadUrl, fmtTime, toast } from '../utils'
+import { downloadUrl, fmtTime, setSpeakNoticePref, speakNoticeEnabled, toast } from '../utils'
 import { Empty, Keys, Spinner, TypeBadge } from '../components/Bits'
 import { Icon } from '../components/Icon'
 import { Segmented, Stepper, Toggle } from '../components/Controls'
@@ -45,6 +45,7 @@ export function Settings() {
     sentence: '',
     translation: '',
   })
+  const [speakNotice, setSpeakNotice] = useState(speakNoticeEnabled)
 
   useEffect(() => {
     Promise.all([api.get<SettingsT>('/api/settings'), api.get<{ db: string }>('/api/health'), api.get<Preferences>('/api/prefs')])
@@ -310,6 +311,23 @@ export function Settings() {
               <Keys keys={keys as string[]} />
             </div>
           ))}
+        </div>
+      </section>
+
+      <section className="card">
+        <div className="settings-row">
+          <div>
+            <div className="settings-title">朗读失败时提示</div>
+            <div className="desc">没有可用语音、网络语音连不上时弹出提示；关闭后朗读失败不再提示（提示里也可以选"这次学习不再提示"）</div>
+          </div>
+          <Toggle
+            on={speakNotice}
+            onChange={(v) => {
+              setSpeakNotice(v)
+              setSpeakNoticePref(v)
+            }}
+            label="朗读失败时提示"
+          />
         </div>
       </section>
     </>

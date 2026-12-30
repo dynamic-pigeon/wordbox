@@ -1717,6 +1717,29 @@ textarea.input {
   white-space: nowrap;
 }
 
+/* 带按钮的提示要能点 */
+.toast.with-action {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.toast-action {
+  background: color-mix(in srgb, currentColor 14%, transparent);
+  color: inherit;
+  border: 0;
+  border-radius: 980px;
+  padding: 3px 10px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.toast-action:hover {
+  background: color-mix(in srgb, currentColor 24%, transparent);
+}
+
 @media (max-width: 734px) {
   .toast-wrap {
     top: auto;

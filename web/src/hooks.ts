@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import type { ToastAction } from './utils'
 
 /** 极简 hash 路由：#/study、#/library/12 */
 export function useHashRoute() {
@@ -54,17 +55,22 @@ export function useLocalStorage<T>(key: string, initial: T): [T, (v: T | ((p: T)
 }
 
 export function useToast() {
-  const [items, setItems] = useState<{ id: number; text: string }[]>([])
+  const [items, setItems] = useState<{ id: number; text: string; action?: ToastAction }[]>([])
+  const dismiss = useCallback((id: number) => setItems((l) => l.filter((x) => x.id !== id)), [])
   useEffect(() => {
     let seq = 0
     const onToast = (e: Event) => {
-      const text = String((e as CustomEvent).detail ?? '')
+      const d = (e as CustomEvent).detail
+      const text = typeof d === 'string' ? d : String(d?.text ?? '')
+      if (!text) return
+      const action = d && typeof d === 'object' ? (d.action as ToastAction | undefined) : undefined
       const id = ++seq
-      setItems((l) => [...l, { id, text }])
-      window.setTimeout(() => setItems((l) => l.filter((x) => x.id !== id)), 2200)
+      setItems((l) => [...l, { id, text, action }])
+      // 带按钮的多停一会儿，留出点的时间
+      window.setTimeout(() => dismiss(id), action ? 8000 : 2200)
     }
     window.addEventListener('wordbox:toast', onToast)
     return () => window.removeEventListener('wordbox:toast', onToast)
-  }, [])
-  return items
+  }, [dismiss])
+  return { items, dismiss }
 }

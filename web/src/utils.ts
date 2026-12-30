@@ -79,33 +79,119 @@ export function retention(interval: number, t: number): number {
 
 let voices: SpeechSynthesisVoice[] = []
 if ('speechSynthesis' in window) {
-  voices = window.speechSynthesis.getVoices()
-  window.speechSynthesis.onvoiceschanged = () => {
+  const load = () => {
     voices = window.speechSynthesis.getVoices()
   }
+  load()
+  window.speechSynthesis.onvoiceschanged = load
+}
+
+/** 偏好的语音名（按顺序）。只在本地语音之间排序，Google 的网络语音永远排最后（国内连不上）。 */
+const PREFERRED_VOICES = ['Microsoft Aria', 'Microsoft Jenny', 'Microsoft Zira', 'Microsoft David', 'Microsoft Mark', 'Samantha', 'Aria', 'Google US English']
+
+/** 选声：同一语言的候选里，本地语音 > 偏好名单 > 其它；找不到精确 lang 就退到同种语言（en-US → en-GB）。 */
+function pickVoice(lang: string): SpeechSynthesisVoice | undefined {
+  const norm = (l: string) => l.replace('_', '-').toLowerCase()
+  const want = norm(lang)
+  const base = want.split('-')[0]
+  const exact = voices.filter((v) => norm(v.lang) === want)
+  const nearby = voices.filter((v) => norm(v.lang) !== want && norm(v.lang).startsWith(`${base}-`))
+  const score = (v: SpeechSynthesisVoice) => {
+    const idx = PREFERRED_VOICES.findIndex((p) => v.name.includes(p))
+    return (v.localService ? 0 : 1000) + (idx === -1 ? 500 : idx)
+  }
+  return [...exact, ...nearby].sort((a, b) => score(a) - score(b))[0]
+}
+
+const SPEAK_ERRORS: Record<string, string> = {
+  'not-allowed': '浏览器拦截了朗读，先点一下页面再试',
+  'audio-busy': '音频设备被占用',
+  'audio-hardware': '音频输出设备不可用',
+  'language-unavailable': '浏览器没有这个语言的语音',
+  'voice-unavailable': '语音不可用',
 }
 
 export function speak(text: string, lang = 'en-US') {
   if (!('speechSynthesis' in window)) return
   const synth = window.speechSynthesis
-  synth.cancel()
   const u = new SpeechSynthesisUtterance(text)
   u.lang = lang
   u.rate = 0.95
-  const preferred = ['Samantha', 'Aria', 'Google US English', 'Microsoft Zira', 'Microsoft Aria', 'Jenny']
-  const en = voices.filter((v) => v.lang.replace('_', '-').toLowerCase().startsWith(lang.toLowerCase()))
-  const v =
-    en.find((x) => preferred.some((p) => x.name.includes(p))) ??
-    en.find((x) => x.default) ??
-    en[0]
+  const v = pickVoice(lang)
   if (v) u.voice = v
-  synth.speak(u)
+  else if (voices.length) speakNotice(`没有 ${lang} 的语音，用浏览器默认语音朗读`)
+
+  // 不再静默失败：出错，或 3 秒内还没开始朗读（网络语音连不上时 Chrome 常常一声不吭），都给出提示
+  let started = false
+  let watchdog: number | undefined
+  const fail = (reason?: string) => {
+    window.clearTimeout(watchdog)
+    speakNotice(
+      reason ?? (v && !v.localService ? `「${v.name}」是网络语音，连不上服务器。装一个本地语音或改用 Edge` : '朗读没有反应，刷新页面或重启浏览器再试'),
+    )
+  }
+  u.onstart = () => {
+    started = true
+    window.clearTimeout(watchdog)
+  }
+  u.onend = () => window.clearTimeout(watchdog)
+  u.onerror = (e) => {
+    if (e.error === 'interrupted' || e.error === 'canceled') return // 我们自己 cancel() 掉的，不算错
+    fail(SPEAK_ERRORS[e.error] ? `朗读失败：${SPEAK_ERRORS[e.error]}` : undefined)
+  }
+  const go = () => {
+    synth.speak(u)
+    watchdog = window.setTimeout(() => {
+      if (!started) fail()
+    }, 3000)
+  }
+  // Chrome 的 cancel() 是异步的，紧跟 speak() 会把新句子一起吞掉：只在确实有东西在读/排队时才 cancel，并延后一拍
+  if (synth.speaking || synth.pending) {
+    synth.cancel()
+    window.setTimeout(go, 60)
+  } else {
+    go()
+  }
+}
+
+export interface ToastAction {
+  label: string
+  onClick: () => void
 }
 
 export const toast = {
-  show(message: string) {
-    window.dispatchEvent(new CustomEvent('wordbox:toast', { detail: message }))
+  show(message: string, action?: ToastAction) {
+    window.dispatchEvent(new CustomEvent('wordbox:toast', { detail: { text: message, action } }))
   },
+}
+
+/** 朗读相关提示（没有可用语音、网络语音连不上等）：提示里可"这次学习不再提示"，设置里可永久关闭。 */
+const SPEAK_NOTICE_PREF = 'wordbox.speakNotice'
+let speakNoticeThisLoad = true
+
+export function speakNoticeEnabled(): boolean {
+  if (!speakNoticeThisLoad) return false
+  try {
+    return localStorage.getItem(SPEAK_NOTICE_PREF) !== 'false'
+  } catch {
+    return true
+  }
+}
+
+/** 设置页用：永久开 / 关，存在浏览器里。 */
+export function setSpeakNoticePref(enabled: boolean) {
+  try {
+    localStorage.setItem(SPEAK_NOTICE_PREF, JSON.stringify(enabled))
+  } catch {
+    /* ignore */
+  }
+}
+
+function speakNotice(text: string) {
+  if (!speakNoticeEnabled()) return
+  toast.show(text, { label: '这次学习不再提示', onClick: () => {
+    speakNoticeThisLoad = false
+  } })
 }
 
 export function downloadUrl(url: string) {

@@ -10,7 +10,7 @@ import { Settings } from './pages/Settings'
 export default function App() {
   const { path, navigate } = useHashRoute()
   const { page, param } = parsePath(path)
-  const toasts = useToast()
+  const { items: toasts, dismiss: dismissToast } = useToast()
 
   // 让锚点变化时把焦点归还给页面，保证快捷键可用
   useEffect(() => {
@@ -38,8 +38,20 @@ export default function App() {
       </main>
       <div className="toast-wrap" aria-live="polite">
         {toasts.map((t) => (
-          <div key={t.id} className="toast">
+          <div key={t.id} className={`toast${t.action ? ' with-action' : ''}`}>
             {t.text}
+            {t.action && (
+              <button
+                type="button"
+                className="toast-action"
+                onClick={() => {
+                  t.action?.onClick()
+                  dismissToast(t.id)
+                }}
+              >
+                {t.action.label}
+              </button>
+            )}
           </div>
         ))}
       </div>
