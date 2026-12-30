@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
 	"path/filepath"
 	"testing"
 
@@ -134,30 +135,33 @@ func TestReviewFlowAndUndo(t *testing.T) {
 		t.Fatalf("undo twice should be not found, got %v", err)
 	}
 
-	// 不认识 → 今天再练；再认识 → 明天
+	// 不认识 → 长期间隔清零、明天到期，但今天还要再答对 2 次
+	tomorrow := AddDays(today, 1)
 	_, _, _ = s.Review(id, sched.GradeUnknown, cfg, s.Now())
 	it, _ = s.GetItem(id)
-	if it.Due != today || it.Lapses != 1 {
+	if it.Due != tomorrow || it.Lapses != 1 || !it.AgainToday || it.RemainToday != 2 {
 		t.Fatalf("got %+v", it)
 	}
 	sess, _ = s.Session(DefaultSettings(), today)
-	found := false
-	for _, si := range sess.Items {
-		if si.ID == id && si.Kind == "review" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("lapsed item should be in today's review queue")
+	if len(sess.Items) != 4 || sess.Items[0].ID != id || sess.Items[0].Kind != "review" || sess.Items[0].First || sess.Items[0].Preview.Know != "今天再练" {
+		t.Fatalf("lapsed item should lead today's queue: %+v", sess.Items)
 	}
 	it, _, _ = s.Review(id, sched.GradeKnow, cfg, s.Now())
-	if it.Interval != 1 || it.Repetitions != 1 {
+	if !it.AgainToday || it.RemainToday != 1 || it.Interval != 0 || it.Due != tomorrow {
+		t.Fatalf("re-appearance must not touch long-term schedule: %+v", it)
+	}
+	sess, _ = s.Session(DefaultSettings(), today)
+	if sess.Items[0].Preview.Know != "明天" || sess.Done != 0 {
+		t.Fatalf("preview/done = %+v / %d", sess.Items[0].Preview, sess.Done)
+	}
+	it, _, _ = s.Review(id, sched.GradeKnow, cfg, s.Now())
+	if it.AgainToday || it.RemainToday != 0 || it.Interval != 0 {
 		t.Fatalf("got %+v", it)
 	}
 
 	// 重新打开：进度与计数来自数据库，最近一次评价可撤销
 	sess, _ = s.Session(DefaultSettings(), today)
-	if sess.Done != 2 || sess.Grades["unknown"] != 1 || sess.Grades["know"] != 1 || sess.Grades["fuzzy"] != 0 {
+	if sess.Done != 1 || sess.Grades["unknown"] != 1 || sess.Grades["know"] != 2 || sess.Grades["fuzzy"] != 0 {
 		t.Fatalf("session progress not persisted: done=%d grades=%+v", sess.Done, sess.Grades)
 	}
 	if sess.LastLog == nil || sess.LastLog.Grade != sched.GradeKnow || sess.LastLog.ItemID != id {
@@ -169,10 +173,10 @@ func TestReviewFlowAndUndo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Total != 4 || d.DoneToday != 2 || d.CorrectToday != 1 || d.ReviewedToday != true || d.Streak != 1 || d.Queue != 3 {
+	if d.Total != 4 || d.DoneToday != 1 || d.CorrectToday != 2 || d.ReviewedToday != true || d.Streak != 1 || d.Queue != 3 {
 		t.Fatalf("dashboard = %+v", d)
 	}
-	if d.Retention7 != 0.5 {
+	if math.Abs(d.Retention7-2.0/3) > 1e-9 {
 		t.Fatalf("retention = %v", d.Retention7)
 	}
 	if len(d.Forecast) != 30 || len(d.Daily) != 84 {
@@ -198,11 +202,21 @@ func TestDailyLimits(t *testing.T) {
 	if sess.New != 2 {
 		t.Fatalf("daily_new limit ignored: %d", sess.New)
 	}
-	// 学 2 个 → 队列为空
+	// 模糊 → 当天再来一次；认识 → 完成
 	for _, it := range sess.Items {
 		_, _, err := s.Review(it.ID, sched.GradeFuzzy, st.Sched, s.Now())
 		if err != nil {
 			t.Fatal(err)
+		}
+	}
+	sess, _ = s.Session(st, s.Today())
+	if len(sess.Items) != 2 || sess.New != 0 {
+		t.Fatalf("fuzzy items should stay in queue: %+v", sess)
+	}
+	for _, it := range sess.Items {
+		it2, _, err := s.Review(it.ID, sched.GradeKnow, st.Sched, s.Now())
+		if err != nil || it2.AgainToday {
+			t.Fatalf("got %+v, %v", it2, err)
 		}
 	}
 	sess, _ = s.Session(st, s.Today())
@@ -351,9 +365,17 @@ func TestDailyTotalCap(t *testing.T) {
 		t.Fatalf("quota after: left=%d distinct=%d", d.LeftToday, d.DistinctToday)
 	}
 
-	// 把答错的词答对 → 队列为空，尽管 daily_new 还允许
-	if _, _, err := s.Review(ids[0], sched.GradeKnow, cfg, s.Now()); err != nil {
-		t.Fatal(err)
+	// 答错的词要答对 2 次才完成；新词不再出现（daily_new 还允许也不出）
+	for i := 0; i < 2; i++ {
+		if _, _, err := s.Review(ids[0], sched.GradeKnow, cfg, s.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			sess, _ = s.Session(st, today)
+			if len(sess.Items) != 1 {
+				t.Fatalf("lapsed item needs 2 hits, got %+v", sess.Items)
+			}
+		}
 	}
 	sess, _ = s.Session(st, today)
 	if len(sess.Items) != 0 {
@@ -478,6 +500,82 @@ func TestDeleteExampleAndExtractedFrom(t *testing.T) {
 	for _, c := range cases {
 		if got := ExtractedFrom(c.sentence, c.expr); got != c.ok {
 			t.Errorf("ExtractedFrom(%q, %q) = %v, want %v (miss=%v)", c.sentence, c.expr, got, c.ok, NotExtracted(c.sentence, c.expr))
+		}
+	}
+}
+
+func TestSameDayMechanics(t *testing.T) {
+	s := openTest(t)
+	defer s.Close()
+	cfg := sched.DefaultConfig()
+	st := DefaultSettings()
+	today := s.Today()
+	tomorrow := AddDays(today, 1)
+	if _, err := s.AddPayload(Payload{Sentences: []SentencePack{{Text: "He ended up paying the bill.", Items: []ItemInput{{Expression: "end up"}}}}}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	id := int64(1)
+
+	// 新词：模糊 → 当天再来（1 次），长期 1 天后
+	it, _, _ := s.Review(id, sched.GradeFuzzy, cfg, s.Now())
+	if !it.AgainToday || it.RemainToday != 1 || it.Due != tomorrow || it.Status != sched.StatusLearning {
+		t.Fatalf("fuzzy: %+v", it)
+	}
+	// 再来时又不认识 → 重新要求 2 次，长期不变
+	it, _, _ = s.Review(id, sched.GradeUnknown, cfg, s.Now())
+	if !it.AgainToday || it.RemainToday != 2 || it.Due != tomorrow || it.Lapses != 0 {
+		t.Fatalf("re-appearance unknown must not touch long-term: %+v", it)
+	}
+	// 模糊：保持 2 次
+	it, _, _ = s.Review(id, sched.GradeFuzzy, cfg, s.Now())
+	if it.RemainToday != 2 {
+		t.Fatalf("fuzzy on re-appearance: %+v", it)
+	}
+	it, logID, _ := s.Review(id, sched.GradeKnow, cfg, s.Now())
+	if it.RemainToday != 1 {
+		t.Fatalf("got %+v", it)
+	}
+	// 撤销 → 回到 2 次
+	it, err := s.Undo(logID)
+	if err != nil || it.RemainToday != 2 || !it.AgainToday {
+		t.Fatalf("undo same-day: %+v %v", it, err)
+	}
+	it, _, _ = s.Review(id, sched.GradeKnow, cfg, s.Now())
+	it, _, _ = s.Review(id, sched.GradeKnow, cfg, s.Now())
+	if it.AgainToday {
+		t.Fatalf("should be done today: %+v", it)
+	}
+	// 进度：1 个完成；队列空
+	sess, _ := s.Session(st, today)
+	if sess.Done != 1 || len(sess.Items) != 0 {
+		t.Fatalf("done=%d queue=%+v", sess.Done, sess.Items)
+	}
+
+	// 学习中标记已掌握：记日志、计入进度、可撤销
+	if _, err := s.AddPayload(Payload{Sentences: []SentencePack{{Items: []ItemInput{{Expression: "bill"}}}}}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	sess, _ = s.Session(st, today)
+	m, logID, err := s.MasterFromStudy(2, s.Now())
+	if err != nil || m.Status != sched.StatusMastered || logID == 0 {
+		t.Fatalf("master: %+v %v", m, err)
+	}
+	sess, _ = s.Session(st, today)
+	if sess.Done != 2 || len(sess.Items) != 0 {
+		t.Fatalf("after master: done=%d queue=%+v", sess.Done, sess.Items)
+	}
+	if it, err = s.Undo(logID); err != nil || it.Status != sched.StatusNew {
+		t.Fatalf("undo master: %+v %v", it, err)
+	}
+
+	// 第二天：again 标记不遗留；当天到期的 2 个词都在队列里
+	sess, _ = s.Session(st, tomorrow)
+	if len(sess.Items) != 2 {
+		t.Fatalf("tomorrow queue: %+v", sess.Items)
+	}
+	for _, si := range sess.Items {
+		if si.AgainToday || !si.First {
+			t.Fatalf("stale again flag: %+v", si)
 		}
 	}
 }

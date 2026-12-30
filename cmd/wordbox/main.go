@@ -320,13 +320,13 @@ func addCmd(args []string) {
 		}
 	}
 	if len(warnings) > 0 {
-		head := "⚠ 以下表达在原句里找不到——items 必须取自所在的 sentence.text："
+		head := "⚠ 原句里找不到："
 		if *strict {
 			fmt.Fprintln(os.Stderr, head)
 			for _, w := range warnings {
 				fmt.Fprintf(os.Stderr, "  ✗ %s\n", w)
 			}
-			fmt.Fprintln(os.Stderr, "  确实来自这句（不规则变形等）→ 给该条目加 \"match\": \"句中形式\" 后重试；有把握也可 \"force\": true")
+			fmt.Fprintln(os.Stderr, "  变形对不上 → 加 \"match\"；确定来自这句 → \"force\": true")
 			os.Exit(1)
 		}
 		if !*asJSON {
@@ -334,7 +334,7 @@ func addCmd(args []string) {
 			for _, w := range warnings {
 				fmt.Printf("  ✗ %s\n", w)
 			}
-			fmt.Println("  （取错了就改正后重新 add；确实来自这句只是变形，可加 \"match\" 或 \"force\": true）")
+			fmt.Println("  变形对不上 → 加 \"match\"；确定来自这句 → \"force\": true")
 		}
 	}
 	if len(forced) > 0 && !*asJSON {

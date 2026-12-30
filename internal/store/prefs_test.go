@@ -50,11 +50,16 @@ func TestPreferencesLifecycle(t *testing.T) {
 		t.Fatalf("blank note should be ignored")
 	}
 
-	// 越界值被夹回
+	// 不设上下限：大于 20 和等于 0 的值都原样保存
 	p.MaxPerSentence = 99
 	saved, _ = s.SavePreferences(p)
-	if saved.MaxPerSentence != 20 {
-		t.Fatalf("max should be clamped, got %d", saved.MaxPerSentence)
+	if saved.MaxPerSentence != 99 {
+		t.Fatalf("max should not be clamped, got %d", saved.MaxPerSentence)
+	}
+	p.MaxPerSentence = 0
+	saved, _ = s.SavePreferences(p)
+	if saved.MaxPerSentence != 0 {
+		t.Fatalf("max=0 should be kept, got %d", saved.MaxPerSentence)
 	}
 }
 

@@ -14,6 +14,7 @@ const schedFields: { key: keyof SchedConfig; label: string; desc: string; step: 
   { key: 'second_factor', label: '第二次间隔系数', desc: '第二次间隔 = EF × 该值，默认 2（即约 5 天）', step: 0.1, digits: 1 },
   { key: 'fuzzy_factor', label: '「模糊」间隔比例', desc: '模糊的间隔 = 认识的间隔 × 该值，默认 0.5', step: 0.05, digits: 2 },
   { key: 'max_interval', label: '最长间隔', desc: '天，默认 365', step: 10 },
+  { key: 'relearn_steps', label: '不认识后再答对', desc: '几次才在今天不再出现，默认 2', step: 1 },
 ]
 
 export function Settings() {
@@ -185,7 +186,7 @@ export function Settings() {
             onClick={() =>
               void save({
                 ...st,
-                sched: { default_ease: 2.5, min_ease: 1.3, max_ease: 3, first_interval: 1, second_factor: 2, fuzzy_factor: 0.5, max_interval: 365 },
+                sched: { default_ease: 2.5, min_ease: 1.3, max_ease: 3, first_interval: 1, second_factor: 2, fuzzy_factor: 0.5, max_interval: 365, relearn_steps: 2 },
               })
             }
           >
@@ -382,7 +383,7 @@ function PrefsCard({
           <div className="settings-title">每句最多记录</div>
           <div className="desc">一句原文里最多提取几条表达</div>
         </div>
-        <Stepper value={prefs.max_per_sentence} onChange={(v) => onChange({ ...prefs, max_per_sentence: v })} min={1} max={8} ariaLabel="每句最多记录" />
+        <Stepper value={prefs.max_per_sentence} onChange={(v) => onChange({ ...prefs, max_per_sentence: v })} max={Infinity} ariaLabel="每句最多记录" />
       </div>
       <div className="field" style={{ marginTop: 14 }}>
         <label>重点类型（数字为优先级）</label>

@@ -29,10 +29,11 @@ func dayOf(ts string) string {
 	return ts
 }
 
-// SessionItem 学习队列中的一项。
+// SessionItem 队列里的一张卡。
 type SessionItem struct {
 	Item
-	Kind    string        `json:"kind"` // review | new
+	Kind    string        `json:"kind"`  // review | new
+	First   bool          `json:"first"` // 今天第一次出现
 	Preview sched.Preview `json:"preview"`
 }
 
@@ -43,19 +44,91 @@ type LastLog struct {
 	Grade  sched.Grade `json:"grade"`
 }
 
-// Session 今日学习队列（先复习、后新词，与默默背单词一致）。
-// Done / Grades / LastLog 来自数据库里今天的记录，重新打开应用后进度得以延续。
+// Session 今日队列：先复习、后新词。
 type Session struct {
 	Today   string         `json:"today"`
 	Reviews int            `json:"reviews"`
 	New     int            `json:"new"`
 	Items   []SessionItem  `json:"items"`
-	Done    int            `json:"done"`   // 今天已作答次数（含答错后再答）
-	Grades  map[string]int `json:"grades"` // 今天各档评价次数 know / fuzzy / unknown
+	Done    int            `json:"done"` // 今天已完成的词条数
+	Grades  map[string]int `json:"grades"`
 	LastLog *LastLog       `json:"last_log,omitempty"`
 }
 
-// reviewedToday 返回今天学过的词条 ID 集合（同一词条多次评价只算一次）。
+func (s *Store) Session(st Settings, today string) (*Session, error) {
+	cfg := st.Sched
+	now := s.now()
+	sess := &Session{Today: today, Items: []SessionItem{}, Grades: map[string]int{"know": 0, "fuzzy": 0, "unknown": 0}}
+	if err := s.resetStaleAgain(today); err != nil {
+		return nil, err
+	}
+	var err error
+	if sess.Grades, err = groupBy(s.db, `SELECT grade, COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)=? GROUP BY grade`, today); err != nil {
+		return nil, err
+	}
+	for _, g := range []string{"know", "fuzzy", "unknown"} {
+		if _, ok := sess.Grades[g]; !ok {
+			sess.Grades[g] = 0
+		}
+	}
+	if row := s.db.QueryRow(`SELECT `+logCols+` FROM review_log WHERE substr(reviewed_at,1,10)=? ORDER BY id DESC LIMIT 1`, today); row != nil {
+		if l, err := scanLog(row); err == nil {
+			sess.LastLog = &LastLog{ID: l.ID, ItemID: l.ItemID, Grade: l.Grade}
+		}
+	}
+	reviewed, newLearned, err := s.reviewedToday(today)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.count(&sess.Done, `SELECT COUNT(DISTINCT item_id) FROM review_log WHERE substr(reviewed_at,1,10)=?
+		AND item_id NOT IN (SELECT id FROM items WHERE again_today=1)`, today); err != nil {
+		return nil, err
+	}
+
+	relearn, err := s.queryItems(`WHERE i.status='learning' AND i.again_today=1 ORDER BY i.last_reviewed ASC, i.id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	due, err := s.queryItems(`WHERE i.status='learning' AND i.due<>'' AND i.due<=? AND i.again_today=0
+		AND i.id NOT IN (SELECT item_id FROM review_log WHERE substr(reviewed_at,1,10)=?) ORDER BY i.due ASC, i.id ASC`, today, today)
+	if err != nil {
+		return nil, err
+	}
+	budget := -1
+	if st.DailyTotal > 0 {
+		budget = max(0, st.DailyTotal-len(reviewed))
+	}
+	if st.DailyReview > 0 && len(due) > st.DailyReview {
+		due = due[:st.DailyReview]
+	}
+	if budget >= 0 && len(due) > budget {
+		due = due[:budget]
+	}
+	if budget >= 0 {
+		budget -= len(due)
+	}
+	for _, it := range append(append([]Item{}, relearn...), due...) {
+		sess.Items = append(sess.Items, SessionItem{Item: it, Kind: "review", First: !reviewed[it.ID], Preview: PreviewFor(cfg, it, now, today)})
+	}
+	sess.Reviews = len(sess.Items)
+
+	n := st.DailyNew - newLearned
+	if budget >= 0 && n > budget {
+		n = budget
+	}
+	if n > 0 {
+		fresh, err := s.queryItems(`WHERE i.status='new' ORDER BY i.created_at ASC, i.id ASC LIMIT ?`, n)
+		if err != nil {
+			return nil, err
+		}
+		sess.New = len(fresh)
+		for _, it := range fresh {
+			sess.Items = append(sess.Items, SessionItem{Item: it, Kind: "new", First: true, Preview: PreviewFor(cfg, it, now, today)})
+		}
+	}
+	return sess, nil
+}
+
 func (s *Store) reviewedToday(today string) (map[int64]bool, int, error) {
 	rows, err := s.db.Query(`SELECT item_id, COUNT(*), MAX(status_before='new') FROM review_log
 		WHERE substr(reviewed_at,1,10)=? GROUP BY item_id`, today)
@@ -80,107 +153,51 @@ func (s *Store) reviewedToday(today string) (map[int64]bool, int, error) {
 	return ids, newLearned, rows.Err()
 }
 
-// Session 生成今日队列：先到期复习，后新词。
-// 每日总量上限 = 复习 + 新学；今天已学过且不再到期的词条占用额度，到期复习优先。
-func (s *Store) Session(st Settings, today string) (*Session, error) {
-	cfg := st.Sched
-	now := s.now()
-	sess := &Session{Today: today, Items: []SessionItem{}, Grades: map[string]int{"know": 0, "fuzzy": 0, "unknown": 0}}
-
-	// 今天已有的作答：进度、计数、最近一次评价
-	var err error
-	if err := s.count(&sess.Done, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)=?`, today); err != nil {
-		return nil, err
-	}
-	if sess.Grades, err = groupBy(s.db, `SELECT grade, COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)=? GROUP BY grade`, today); err != nil {
-		return nil, err
-	}
-	for _, g := range []string{"know", "fuzzy", "unknown"} {
-		if _, ok := sess.Grades[g]; !ok {
-			sess.Grades[g] = 0
+// PreviewFor 按钮下的小字：下次出现的时间；当天还会来的写"今天再练"。
+func PreviewFor(cfg sched.Config, it Item, now time.Time, today string) sched.Preview {
+	if it.AgainToday {
+		p := sched.Preview{Know: "今天再练", Fuzzy: "今天再练", Unknown: "今天再练"}
+		if it.RemainToday <= 1 {
+			p.Know = sched.IntervalLabel(DaysUntil(it.Due, today))
 		}
+		return p
 	}
-	if row := s.db.QueryRow(`SELECT `+logCols+` FROM review_log WHERE substr(reviewed_at,1,10)=? ORDER BY id DESC LIMIT 1`, today); row != nil {
-		if l, err := scanLog(row); err == nil {
-			sess.LastLog = &LastLog{ID: l.ID, ItemID: l.ItemID, Grade: l.Grade}
-		}
-	}
+	return cfg.Preview(it.State(), now)
+}
 
-	reviewed, newLearned, err := s.reviewedToday(today)
-	if err != nil {
-		return nil, err
-	}
-
-	reviews, err := s.queryItems(`WHERE i.status='learning' AND i.due<>'' AND i.due<=? ORDER BY i.due ASC, i.id ASC`, today)
-	if err != nil {
-		return nil, err
-	}
-
-	budget := -1 // -1 = 不限
-	if st.DailyTotal > 0 {
-		charged := len(reviewed)
-		for i := range reviews {
-			if reviewed[reviews[i].ID] {
-				charged-- // 今天答错、仍需再练的词条不重复占额度
-			}
-		}
-		budget = max(0, st.DailyTotal-charged)
-	}
-	if st.DailyReview > 0 && len(reviews) > st.DailyReview {
-		reviews = reviews[:st.DailyReview]
-	}
-	if budget >= 0 && len(reviews) > budget {
-		reviews = reviews[:budget]
-	}
-	sess.Reviews = len(reviews)
-	for i := range reviews {
-		it := reviews[i]
-		sess.Items = append(sess.Items, SessionItem{Item: it, Kind: "review", Preview: cfg.Preview(it.State(), now)})
-	}
-	if budget >= 0 {
-		budget -= len(reviews)
-	}
-
-	n := st.DailyNew - newLearned
-	if budget >= 0 && n > budget {
-		n = budget
-	}
-	if n > 0 {
-		fresh, err := s.queryItems(`WHERE i.status='new' ORDER BY i.created_at ASC, i.id ASC LIMIT ?`, n)
-		if err != nil {
-			return nil, err
-		}
-		sess.New = len(fresh)
-		for i := range fresh {
-			it := fresh[i]
-			sess.Items = append(sess.Items, SessionItem{Item: it, Kind: "new", Preview: cfg.Preview(it.State(), now)})
-		}
-	}
-	return sess, nil
+func (s *Store) resetStaleAgain(today string) error {
+	_, err := s.db.Exec(`UPDATE items SET again_today=0, remain_today=0 WHERE again_today=1 AND substr(last_reviewed,1,10)<>?`, today)
+	return err
 }
 
 // ReviewLog 一条复习记录。
 type ReviewLog struct {
-	ID         int64       `json:"id"`
-	ItemID     int64       `json:"item_id"`
-	Grade      sched.Grade `json:"grade"`
-	Before     sched.State `json:"before"`
-	After      sched.State `json:"after"`
-	DueBefore  string      `json:"due_before"`
-	DueAfter   string      `json:"due_after"`
-	ReviewedAt string      `json:"reviewed_at"`
+	ID           int64       `json:"id"`
+	ItemID       int64       `json:"item_id"`
+	Grade        sched.Grade `json:"grade"`
+	Before       sched.State `json:"before"`
+	After        sched.State `json:"after"`
+	DueBefore    string      `json:"due_before"`
+	DueAfter     string      `json:"due_after"`
+	ReviewedAt   string      `json:"reviewed_at"`
+	AgainBefore  int         `json:"again_before"`
+	RemainBefore int         `json:"remain_before"`
+	AgainAfter   int         `json:"again_after"`
+	RemainAfter  int         `json:"remain_after"`
 }
 
 const logCols = `id, item_id, grade,
 	ease_before, interval_before, reps_before, lapses_before, status_before, due_before,
-	ease_after, interval_after, reps_after, lapses_after, status_after, due_after, reviewed_at`
+	ease_after, interval_after, reps_after, lapses_after, status_after, due_after, reviewed_at,
+	again_before, remain_before, again_after, remain_after`
 
 func scanLog(row interface{ Scan(dest ...any) error }) (*ReviewLog, error) {
 	var l ReviewLog
 	var grade, sb, sa string
 	err := row.Scan(&l.ID, &l.ItemID, &grade,
 		&l.Before.Ease, &l.Before.Interval, &l.Before.Repetitions, &l.Before.Lapses, &sb, &l.DueBefore,
-		&l.After.Ease, &l.After.Interval, &l.After.Repetitions, &l.After.Lapses, &sa, &l.DueAfter, &l.ReviewedAt)
+		&l.After.Ease, &l.After.Interval, &l.After.Repetitions, &l.After.Lapses, &sa, &l.DueAfter, &l.ReviewedAt,
+		&l.AgainBefore, &l.RemainBefore, &l.AgainAfter, &l.RemainAfter)
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +206,7 @@ func scanLog(row interface{ Scan(dest ...any) error }) (*ReviewLog, error) {
 	return &l, nil
 }
 
-// Review 记录一次评价并更新排程，返回更新后的词条与日志 ID。
+// Review 记录一次评价。当天第一次出现决定长期间隔；再次出现只改当天状态。
 func (s *Store) Review(id int64, g sched.Grade, cfg sched.Config, now time.Time) (*Item, int64, error) {
 	if !sched.ValidGrade(g) {
 		return nil, 0, fmt.Errorf("%w: 未知评价 %q", ErrInvalid, g)
@@ -207,18 +224,53 @@ func (s *Store) Review(id int64, g sched.Grade, cfg sched.Config, now time.Time)
 		return nil, 0, ErrNotFound
 	}
 	it := items[0]
-	before := it.State()
-	after := cfg.Apply(before, g, now)
-	due := cfg.Due(after, now)
-	ts := now.Format(time.RFC3339)
-	if _, err := tx.Exec(`UPDATE items SET status=?, ease=?, interval=?, repetitions=?, lapses=?, due=?, last_reviewed=?,
-		review_count=review_count+1, updated_at=? WHERE id=?`,
-		string(after.Status), after.Ease, after.Interval, after.Repetitions, after.Lapses, due, ts, ts, id); err != nil {
+	today := now.Format(sched.DateLayout)
+	var seen int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM review_log WHERE item_id=? AND substr(reviewed_at,1,10)=?`, id, today).Scan(&seen); err != nil {
 		return nil, 0, err
 	}
-	r, err := tx.Exec(`INSERT INTO review_log(`+strings.TrimPrefix(logCols, "id, ")+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+
+	before, after := it.State(), it.State()
+	due := it.Due
+	again, remain := it.AgainToday, it.RemainToday
+	steps := cfg.Normalized().RelearnSteps
+	if seen == 0 {
+		after = cfg.Apply(before, g, now)
+		switch g {
+		case sched.GradeKnow:
+			again, remain = false, 0
+		case sched.GradeFuzzy:
+			again, remain = true, 1
+		default:
+			again, remain = true, steps
+		}
+		due = cfg.Due(after, now)
+		if again && due <= today {
+			due = now.AddDate(0, 0, 1).Format(sched.DateLayout)
+		}
+	} else {
+		switch g {
+		case sched.GradeKnow:
+			remain = max(0, remain-1)
+			again = remain > 0
+		case sched.GradeFuzzy:
+			remain = max(remain, 1)
+			again = true
+		default:
+			remain = steps
+			again = true
+		}
+	}
+	ts := now.Format(time.RFC3339)
+	if _, err := tx.Exec(`UPDATE items SET status=?, ease=?, interval=?, repetitions=?, lapses=?, due=?, last_reviewed=?,
+		review_count=review_count+1, again_today=?, remain_today=?, updated_at=? WHERE id=?`,
+		string(after.Status), after.Ease, after.Interval, after.Repetitions, after.Lapses, due, ts, boolInt(again), remain, ts, id); err != nil {
+		return nil, 0, err
+	}
+	r, err := tx.Exec(`INSERT INTO review_log(`+strings.TrimPrefix(logCols, "id, ")+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, string(g), before.Ease, before.Interval, before.Repetitions, before.Lapses, string(before.Status), it.Due,
-		after.Ease, after.Interval, after.Repetitions, after.Lapses, string(after.Status), due, ts)
+		after.Ease, after.Interval, after.Repetitions, after.Lapses, string(after.Status), due, ts,
+		boolInt(it.AgainToday), it.RemainToday, boolInt(again), remain)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -231,6 +283,46 @@ func (s *Store) Review(id int64, g sched.Grade, cfg sched.Config, now time.Time)
 		return nil, 0, err
 	}
 	return updated, logID, nil
+}
+
+// MasterFromStudy 学习中标记已掌握，记一条日志以便计入今日进度、可撤销。
+func (s *Store) MasterFromStudy(id int64, now time.Time) (*Item, int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+	items, err := queryItems(tx, `WHERE i.id=?`, id)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(items) == 0 {
+		return nil, 0, ErrNotFound
+	}
+	it := items[0]
+	if it.Status == sched.StatusMastered {
+		return &it, 0, nil
+	}
+	before := it.State()
+	after := before
+	after.Status = sched.StatusMastered
+	ts := now.Format(time.RFC3339)
+	if _, err := tx.Exec(`UPDATE items SET status=?, again_today=0, remain_today=0, updated_at=? WHERE id=?`, string(after.Status), ts, id); err != nil {
+		return nil, 0, err
+	}
+	r, err := tx.Exec(`INSERT INTO review_log(`+strings.TrimPrefix(logCols, "id, ")+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id, string(sched.GradeKnow), before.Ease, before.Interval, before.Repetitions, before.Lapses, string(before.Status), it.Due,
+		after.Ease, after.Interval, after.Repetitions, after.Lapses, string(after.Status), it.Due, ts,
+		boolInt(it.AgainToday), it.RemainToday, 0, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	logID, _ := r.LastInsertId()
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	updated, err := s.GetItem(id)
+	return updated, logID, err
 }
 
 // Undo 撤销一次复习；logID 为 0 时撤销最近一次。
@@ -258,9 +350,9 @@ func (s *Store) Undo(logID int64) (*Item, error) {
 	var prev string
 	_ = tx.QueryRow(`SELECT MAX(reviewed_at) FROM review_log WHERE item_id=? AND id<?`, l.ItemID, logID).Scan(&prev)
 	if _, err := tx.Exec(`UPDATE items SET status=?, ease=?, interval=?, repetitions=?, lapses=?, due=?, last_reviewed=?,
-		review_count=MAX(review_count-1, 0), updated_at=? WHERE id=?`,
+		review_count=MAX(review_count-1, 0), again_today=?, remain_today=?, updated_at=? WHERE id=?`,
 		string(l.Before.Status), l.Before.Ease, l.Before.Interval, l.Before.Repetitions, l.Before.Lapses, l.DueBefore, prev,
-		s.now().Format(time.RFC3339), l.ItemID); err != nil {
+		l.AgainBefore, l.RemainBefore, s.now().Format(time.RFC3339), l.ItemID); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM review_log WHERE id=?`, logID); err != nil {
@@ -359,7 +451,8 @@ func (s *Store) Dashboard(st Settings, today string) (*Dashboard, error) {
 		!q(&d.Mastered, `SELECT COUNT(*) FROM items WHERE status='mastered'`) ||
 		!q(&d.DueToday, `SELECT COUNT(*) FROM items WHERE status='learning' AND due<>'' AND due<=?`, today) ||
 		!q(&d.NewLearnedToday, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)=? AND status_before='new'`, today) ||
-		!q(&d.DoneToday, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)=?`, today) ||
+		!q(&d.DoneToday, `SELECT COUNT(DISTINCT item_id) FROM review_log WHERE substr(reviewed_at,1,10)=?
+			AND item_id NOT IN (SELECT id FROM items WHERE again_today=1)`, today) ||
 		!q(&d.CorrectToday, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)=? AND grade IN ('know','fuzzy')`, today) {
 		return nil, fmt.Errorf("dashboard: 查询失败")
 	}
@@ -370,21 +463,7 @@ func (s *Store) Dashboard(st Settings, today string) (*Dashboard, error) {
 	}
 	d.DistinctToday = len(reviewed)
 	if st.DailyTotal > 0 {
-		due, err := s.queryItems(`WHERE i.status='learning' AND i.due<>'' AND i.due<=?`, today)
-		if err != nil {
-			return nil, err
-		}
-		charged := len(reviewed)
-		for i := range due {
-			if reviewed[due[i].ID] {
-				charged--
-			}
-		}
-		if st.DailyReview > 0 && len(due) > st.DailyReview {
-			due = due[:st.DailyReview]
-		}
-		// 剩余额度 = 总量 - 已学过的 - 还要复习的
-		d.LeftToday = max(0, st.DailyTotal-charged-len(due))
+		d.LeftToday = max(0, st.DailyTotal-len(reviewed))
 	}
 	var t7, c7 int
 	if !q(&t7, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)>=?`, AddDays(today, -6)) ||
@@ -448,6 +527,7 @@ func (s *Store) Dashboard(st Settings, today string) (*Dashboard, error) {
 		return nil, err
 	}
 	d.Queue = len(sess.Items)
+	d.DoneToday = sess.Done
 	return d, nil
 }
 
@@ -739,10 +819,11 @@ func (s *Store) Import(ex *Export, cfg sched.Config) (added, merged int, err err
 			updated = now
 		}
 		r, err := tx.Exec(`INSERT INTO items(language, type, expression, normalized, meaning, ipa, note, tags,
-			status, ease, interval, repetitions, lapses, due, last_reviewed, review_count, sentence_id, created_at, updated_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			status, ease, interval, repetitions, lapses, due, last_reviewed, review_count, sentence_id, created_at, updated_at, again_today, remain_today)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			lang, NormalizeType(it.Type), strings.TrimSpace(it.Expression), norm, it.Meaning, it.IPA, it.Note, it.Tags,
-			string(st.Status), st.Ease, st.Interval, st.Repetitions, st.Lapses, it.Due, it.LastReviewed, it.ReviewCount, nullableID(sid), created, updated)
+			string(st.Status), st.Ease, st.Interval, st.Repetitions, st.Lapses, it.Due, it.LastReviewed, it.ReviewCount, nullableID(sid), created, updated,
+			boolInt(it.AgainToday), it.RemainToday)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -766,10 +847,11 @@ func (s *Store) Import(ex *Export, cfg sched.Config) (added, merged int, err err
 		if !ok || !fresh[l.ItemID] {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT INTO review_log(`+strings.TrimPrefix(logCols, "id, ")+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		if _, err := tx.Exec(`INSERT INTO review_log(`+strings.TrimPrefix(logCols, "id, ")+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			iid, string(l.Grade),
 			l.Before.Ease, l.Before.Interval, l.Before.Repetitions, l.Before.Lapses, string(l.Before.Status), l.DueBefore,
-			l.After.Ease, l.After.Interval, l.After.Repetitions, l.After.Lapses, string(l.After.Status), l.DueAfter, l.ReviewedAt); err != nil {
+			l.After.Ease, l.After.Interval, l.After.Repetitions, l.After.Lapses, string(l.After.Status), l.DueAfter, l.ReviewedAt,
+			l.AgainBefore, l.RemainBefore, l.AgainAfter, l.RemainAfter); err != nil {
 			return 0, 0, err
 		}
 	}

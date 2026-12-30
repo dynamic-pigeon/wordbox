@@ -174,7 +174,8 @@ func (s *Server) review(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"item": item, "log_id": logID})
+	writeJSON(w, 200, map[string]any{"item": item, "log_id": logID, "again": item.AgainToday,
+		"preview": store.PreviewFor(st.Sched, *item, s.st.Now(), s.st.Today())})
 }
 
 func (s *Server) undo(w http.ResponseWriter, r *http.Request) {
@@ -296,10 +297,20 @@ func (s *Server) itemStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Status sched.Status `json:"status"`
+		Status    sched.Status `json:"status"`
+		FromStudy bool         `json:"from_study"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		fail(w, fmt.Errorf("%w: %v", store.ErrInvalid, err))
+		return
+	}
+	if req.FromStudy && req.Status == sched.StatusMastered {
+		item, logID, err := s.st.MasterFromStudy(id, s.st.Now())
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"item": item, "log_id": logID})
 		return
 	}
 	item, err := s.st.SetStatus(id, req.Status)
@@ -503,7 +514,6 @@ const notBuiltPage = `<!doctype html>
 main{max-width:520px;padding:40px;background:#fff;border-radius:22px;box-shadow:0 4px 16px rgba(0,0,0,.06)}
 h1{font-size:28px;margin:0 0 8px;letter-spacing:-.01em}p{color:#6e6e73;line-height:1.5}code{background:#f5f5f7;padding:2px 6px;border-radius:6px;font-size:14px}
 pre{background:#f5f5f7;padding:14px 16px;border-radius:12px;font-size:14px;line-height:1.6;overflow:auto}</style></head>
-<body><main><h1>前端尚未构建</h1><p>这个二进制里没有 React 构建产物（dist 未提交到仓库）。在源码目录执行：</p>
+<body><main><h1>前端未构建</h1><p>在源码目录执行：</p>
 <pre>cd web && npm install && npm run build
-go build -o wordbox ./cmd/wordbox</pre>
-<p>API 接口（<code>/api/...</code>）不受影响。</p></main></body></html>`
+go build -o wordbox ./cmd/wordbox</pre></main></body></html>`

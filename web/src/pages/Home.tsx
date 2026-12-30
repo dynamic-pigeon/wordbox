@@ -37,12 +37,12 @@ export function Home({ navigate }: { navigate: (p: string) => void }) {
           : `今天有 ${d.queue} 个要学`
   const cappedOut = d.queue === 0 && d.daily_total > 0 && d.left_today === 0 && (d.new > 0 || d.due_today > 0)
   const lede = cappedOut
-    ? `今天已达到总量上限 ${d.daily_total} 个，剩下的明天继续。`
+    ? `今日额度（${d.daily_total}）已用完`
     : d.total === 0
-      ? '把句子交给 AI 翻译，它会自动把值得学的单词、搭配、句式收进这里，按遗忘曲线安排复习。'
+      ? '让 AI 翻译时顺手记词，按遗忘曲线复习。'
       : d.streak > 0
-        ? `已连续打卡 ${d.streak} 天，近 7 天正确率 ${pct(d.retention_7)}。`
-        : '每天几分钟，让记忆留在长期记忆里。'
+        ? `已连续 ${d.streak} 天 · 正确率 ${pct(d.retention_7)}`
+        : ''
   const latest = data.latest ?? []
 
   return (

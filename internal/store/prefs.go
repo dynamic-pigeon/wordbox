@@ -68,12 +68,6 @@ func (p *Preferences) normalize() {
 	if p.Difficulty == "" {
 		p.Difficulty = d.Difficulty
 	}
-	if p.MaxPerSentence <= 0 {
-		p.MaxPerSentence = d.MaxPerSentence
-	}
-	if p.MaxPerSentence > 20 {
-		p.MaxPerSentence = 20
-	}
 	p.Focus = cleanList(p.Focus, true)
 	if len(p.Focus) == 0 {
 		p.Focus = d.Focus

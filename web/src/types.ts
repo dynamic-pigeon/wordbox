@@ -49,6 +49,8 @@ export interface Item {
   sentence?: Sentence | null
   /** 表达在主例句里的实际形式（如 ended up ↔ end up），高亮用 */
   sentence_match?: string
+  again_today: boolean
+  remain_today: number
   examples?: Example[] | null
   created_at: string
   updated_at: string
@@ -62,6 +64,7 @@ export interface Preview {
 
 export interface SessionItem extends Item {
   kind: 'review' | 'new'
+  first: boolean
   preview: Preview
 }
 
@@ -124,6 +127,7 @@ export interface SchedConfig {
   second_factor: number
   fuzzy_factor: number
   max_interval: number
+  relearn_steps: number
 }
 
 export interface Settings {

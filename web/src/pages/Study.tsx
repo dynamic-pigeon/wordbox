@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import type { Grade, Item, Session, SessionItem } from '../types'
-import { GRADE_LABEL, speak } from '../utils'
+import { speak } from '../utils'
 import { Empty, Highlight, Keys, SpeakButton, TypeBadge } from '../components/Bits'
 import { Icon } from '../components/Icon'
 import { ProgressRing } from '../components/ProgressRing'
@@ -10,13 +10,21 @@ import { useLocalStorage } from '../hooks'
 interface UndoEntry {
   logId: number
   grade: Grade
-  requeued: boolean
   itemId: number
-  /** 来自上次会话的最后一次评价（重新打开后仍可撤销） */
+  /** 这次评价让词今天不再出现（计入完成数） */
+  counted: boolean
+  /** 这次评价后词被重新排进队列 */
+  again: boolean
+  /** 标记已掌握：撤销时把词放回队列 */
+  mastered?: { item: SessionItem }
   persisted?: boolean
 }
 
-const REQUEUE_GAP = 3
+const GRADE_TEXT: Record<'new' | 'review', Record<Grade, string>> = {
+  new: { know: '认识', fuzzy: '不确定', unknown: '不认识' },
+  review: { know: '认识', fuzzy: '模糊', unknown: '忘记' },
+}
+const REQUEUE_GAP: Record<Grade, number> = { unknown: 3, fuzzy: 8, know: 0 }
 
 export function Study({ navigate }: { navigate: (p: string) => void }) {
   const [queue, setQueue] = useState<SessionItem[]>([])
@@ -25,7 +33,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
   const [counts, setCounts] = useState<Record<Grade, number>>({ know: 0, fuzzy: 0, unknown: 0 })
-  const [today, setToday] = useState({ done: 0 })
+  const [done, setDone] = useState(0)
   const [undo, setUndo] = useState<UndoEntry[]>([])
   const [busy, setBusy] = useState(false)
   const [autoSpeak, setAutoSpeak] = useLocalStorage<boolean>('wordbox.autospeak', true)
@@ -40,13 +48,11 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
       setQueue(s.items)
       setIdx(0)
       setPhase('ask')
-      // 进度从数据库里今天的记录恢复：重开后继续上次的位置
-      const grades = { know: s.grades?.know ?? 0, fuzzy: s.grades?.fuzzy ?? 0, unknown: s.grades?.unknown ?? 0 }
-      setCounts(grades)
-      setToday({ done: s.done ?? 0 })
+      setCounts({ know: s.grades?.know ?? 0, fuzzy: s.grades?.fuzzy ?? 0, unknown: s.grades?.unknown ?? 0 })
+      setDone(s.done ?? 0)
       setUndo(
         s.last_log
-          ? [{ logId: s.last_log.id, grade: s.last_log.grade, requeued: s.last_log.grade === 'unknown', itemId: s.last_log.item_id, persisted: true }]
+          ? [{ logId: s.last_log.id, grade: s.last_log.grade, itemId: s.last_log.item_id, counted: false, again: false, persisted: true }]
           : [],
       )
     } catch (e) {
@@ -62,8 +68,8 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
 
   const current = queue[idx] ?? null
   const finished = !loading && !err && idx >= queue.length
+  const remaining = queue.length - idx
 
-  // 新卡出现时自动朗读
   useEffect(() => {
     if (current && autoSpeak && current.type !== 'pattern') speak(current.expression)
   }, [current?.id, idx]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -73,16 +79,20 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
       if (!current || phase !== 'answer' || busy) return
       setBusy(true)
       try {
-        const res = await api.post<{ item: Item; log_id: number }>('/api/review', { item_id: current.id, grade: g })
-        const requeued = g === 'unknown'
-        const pos = idxRef.current + 1 + REQUEUE_GAP
+        const res = await api.post<{ item: Item; log_id: number; again: boolean; preview: SessionItem['preview'] }>('/api/review', {
+          item_id: current.id,
+          grade: g,
+        })
+        const again = res.again
+        const pos = idxRef.current + 1 + REQUEUE_GAP[g]
         setQueue((q) => {
-          if (!requeued) return q
+          if (!again) return q
           const nq = q.slice()
-          nq.splice(Math.min(pos, nq.length), 0, { ...current, ...res.item, kind: 'review' })
+          nq.splice(Math.min(pos, nq.length), 0, { ...current, ...res.item, preview: res.preview, kind: 'review', first: false })
           return nq
         })
-        setUndo((u) => [...u, { logId: res.log_id, grade: g, requeued, itemId: current.id }])
+        if (!again) setDone((d) => d + 1)
+        setUndo((u) => [...u, { logId: res.log_id, grade: g, itemId: current.id, counted: !again, again }])
         setCounts((c) => ({ ...c, [g]: c[g] + 1 }))
         setPhase('ask')
         setIdx((i) => i + 1)
@@ -95,6 +105,22 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
     [current, phase, busy],
   )
 
+  const masterCurrent = useCallback(async () => {
+    if (!current || busy) return
+    setBusy(true)
+    try {
+      const res = await api.post<{ item: Item; log_id: number }>(`/api/items/${current.id}/status`, { status: 'mastered', from_study: true })
+      setQueue((q) => q.filter((it) => it.id !== current.id))
+      setDone((d) => d + 1)
+      if (res.log_id) setUndo((u) => [...u, { logId: res.log_id, grade: 'know', itemId: current.id, counted: true, again: false, mastered: { item: current } }])
+      setPhase('ask')
+    } catch (e) {
+      setErr((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }, [current, busy])
+
   const undoLast = useCallback(async () => {
     const last = undo[undo.length - 1]
     if (!last || busy) return
@@ -104,20 +130,21 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
     try {
       await api.post('/api/review/undo', { id: last.logId })
       if (atStart) {
-        // 撤销的是上次会话的最后一次评价：被撤销的词会重新回到队列，整体重新拉取
         await load()
         return
       }
       setQueue((q) => {
         let nq = q.slice()
-        if (last.requeued) {
+        if (last.again) {
           const p = nq.findIndex((it, i) => i >= idxRef.current && it.id === last.itemId)
           if (p >= 0) nq.splice(p, 1)
         }
+        if (last.mastered) nq.splice(idxRef.current, 0, last.mastered.item)
         return nq
       })
+      if (last.counted) setDone((d) => Math.max(0, d - 1))
       setUndo((u) => u.slice(0, -1))
-      setCounts((c) => ({ ...c, [last.grade]: Math.max(0, c[last.grade] - 1) }))
+      if (!last.persisted) setCounts((c) => ({ ...c, [last.grade]: Math.max(0, c[last.grade] - 1) }))
       setIdx((i) => i - 1)
       setPhase('answer')
     } catch (e) {
@@ -126,20 +153,6 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
       setBusy(false)
     }
   }, [undo, busy, load])
-
-  const masterCurrent = useCallback(async () => {
-    if (!current || busy) return
-    setBusy(true)
-    try {
-      await api.post(`/api/items/${current.id}/status`, { status: 'mastered' })
-      setQueue((q) => q.filter((it) => it.id !== current.id))
-      setPhase('ask')
-    } catch (e) {
-      setErr((e as Error).message)
-    } finally {
-      setBusy(false)
-    }
-  }, [current, busy])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -181,7 +194,6 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
           <Icon name="check" size={36} />
         </ProgressRing>
         <h1>{learned === 0 ? '今天没有任务' : '今日任务完成'}</h1>
-        <p>{learned === 0 ? '词库里没有待复习的内容，新词也会按每日上限出现。去读点东西，让 AI 帮你记录吧。' : `今天评价 ${learned} 次。明天记得回来看看，遗忘曲线在等你。`}</p>
         {learned > 0 && (
           <div className="grade-summary">
             <div className="gs k">
@@ -210,10 +222,11 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
     )
   }
 
-  // x / y 中的 x 包含今天已作答的次数，重新打开不会归零
-  const pos = today.done + idx
-  const total = today.done + queue.length
-  const progress = total === 0 ? 0 : (pos / total) * 100
+  const total = done + remaining
+  const progress = total === 0 ? 0 : (done / total) * 100
+  const isNew = current.kind === 'new'
+  const again = current.kind === 'review' && !current.first
+  const labels = GRADE_TEXT[current.kind]
 
   return (
     <>
@@ -221,11 +234,11 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
         <button className="icon-btn plain" onClick={() => navigate('/')} aria-label="退出学习" type="button">
           <Icon name="xmark" />
         </button>
-        <div className="study-progress" aria-label={`进度 ${pos}/${total}`}>
+        <div className="study-progress" aria-label={`进度 ${done}/${total}`}>
           <div style={{ width: `${progress}%` }} />
         </div>
         <span className="study-count">
-          {pos} / {total}
+          {done} / {total}
         </span>
         <button className="icon-btn plain" onClick={() => void undoLast()} disabled={undo.length === 0} aria-label="撤销上一次评价" type="button">
           <Icon name="undo" />
@@ -236,9 +249,9 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
       </div>
 
       {current && (
-        <article className="study-card" key={`${current.id}-${idx}`}>
+        <article className={`study-card${isNew ? ' is-new' : ''}`} key={`${current.id}-${idx}`}>
           <div className="study-kind hstack">
-            <span className={`badge ${current.kind === 'new' ? 'today' : ''}`}>{current.kind === 'new' ? '新词' : '复习'}</span>
+            <span className={`badge ${isNew ? 'today' : ''}`}>{isNew ? '新词' : again ? '复习 · 再练' : '复习'}</span>
             <TypeBadge type={current.type} />
           </div>
           <h1 className={`study-expression ${current.type}`}>{current.expression}</h1>
@@ -256,7 +269,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
 
           {phase === 'ask' ? (
             <>
-              <p className="study-hint">先回忆意思，再查看答案</p>
+              {!isNew && <p className="study-hint">先回忆意思</p>}
               <button className="btn btn-primary btn-lg study-reveal" onClick={() => setPhase('answer')} type="button">
                 查看释义 <Keys keys={['空格']} />
               </button>
@@ -283,7 +296,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
           <div className="grade-row">
             {(['unknown', 'fuzzy', 'know'] as Grade[]).map((g, i) => (
               <button key={g} className={`grade grade-${g}`} onClick={() => void answer(g)} disabled={busy} type="button">
-                <span className="grade-label">{GRADE_LABEL[g]}</span>
+                <span className="grade-label">{labels[g]}</span>
                 <span className="grade-sub">{current.preview[g]}</span>
                 <Keys keys={[String(i + 1)]} />
               </button>
@@ -294,7 +307,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
               <b className="g-k">{counts.know}</b> 认识 · <b className="g-f">{counts.fuzzy}</b> 模糊 · <b className="g-u">{counts.unknown}</b> 不认识
             </span>
             <button className="btn btn-link small" onClick={() => void masterCurrent()} disabled={busy} type="button">
-              太熟了，标记已掌握 <Keys keys={['M']} />
+              太熟了 <Keys keys={['M']} />
             </button>
           </div>
         </>
@@ -305,7 +318,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
             <Keys keys={['1', '2', '3']} /> 评价 · <Keys keys={['⌘Z']} /> 撤销
           </span>
           <span className="muted small">
-            剩余 {queue.length - idx} · 新词 {queue.slice(idx).filter((x) => x.kind === 'new').length}
+            剩余 {remaining} · 新词 {queue.slice(idx).filter((x) => x.kind === 'new').length}
           </span>
         </div>
       )}

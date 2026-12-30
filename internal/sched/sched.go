@@ -1,10 +1,12 @@
 // Package sched 实现遗忘曲线复习算法。
 //
 // 算法以 SuperMemo-2 为核心（默默背单词同样基于 SM-2 改良），
-// 并按默默背单词的交互习惯做了三点调整：
-//  1. 三档评价：不认识 / 模糊 / 认识；
+// 并按默默背单词的交互习惯做了调整：
+//  1. 三档评价：不认识（忘记）/ 模糊 / 认识；
 //  2. 「模糊」给出发力更温和的间隔（不会比上次更短，也不会超过「认识」）；
-//  3. 「不认识」清零连续次数并把词重新排进本次学习。
+//  3. 「不认识」清零连续次数；
+//  4. 当天第一次出现的评价决定长期间隔；「模糊」「不认识」当天必须再出现，
+//     再次出现时的评价只影响当天，不改长期间隔（见 store.Review 与 RelearnSteps）。
 package sched
 
 import (
@@ -48,6 +50,7 @@ type Config struct {
 	SecondFactor  float64 `json:"second_factor"`  // 第二次间隔 = EF × 该系数
 	FuzzyFactor   float64 `json:"fuzzy_factor"`   // 「模糊」相对「认识」的间隔比例
 	MaxInterval   int     `json:"max_interval"`   // 最长间隔（天）
+	RelearnSteps  int     `json:"relearn_steps"`  // 「不认识」后当天需再答对几次才不再出现
 }
 
 // DefaultConfig 默认参数。
@@ -60,6 +63,7 @@ func DefaultConfig() Config {
 		SecondFactor:  2.0,
 		FuzzyFactor:   0.5,
 		MaxInterval:   365,
+		RelearnSteps:  2,
 	}
 }
 
@@ -88,6 +92,9 @@ func (c Config) normalized() Config {
 	}
 	if c.MaxInterval <= 0 {
 		c.MaxInterval = d.MaxInterval
+	}
+	if c.RelearnSteps <= 0 {
+		c.RelearnSteps = d.RelearnSteps
 	}
 	return c
 }

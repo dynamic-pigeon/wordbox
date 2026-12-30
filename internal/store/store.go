@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,6 +110,8 @@ var schema = []string{
 		due           TEXT NOT NULL DEFAULT '',
 		last_reviewed TEXT NOT NULL DEFAULT '',
 		review_count  INTEGER NOT NULL DEFAULT 0,
+		again_today   INTEGER NOT NULL DEFAULT 0,
+		remain_today  INTEGER NOT NULL DEFAULT 0,
 		sentence_id   INTEGER REFERENCES sentences(id) ON DELETE SET NULL,
 		created_at    TEXT NOT NULL,
 		updated_at    TEXT NOT NULL,
@@ -140,7 +143,11 @@ var schema = []string{
 		lapses_after   INTEGER NOT NULL,
 		status_after   TEXT NOT NULL,
 		due_after      TEXT NOT NULL,
-		reviewed_at    TEXT NOT NULL
+		reviewed_at    TEXT NOT NULL,
+		again_before   INTEGER NOT NULL DEFAULT 0,
+		remain_before  INTEGER NOT NULL DEFAULT 0,
+		again_after    INTEGER NOT NULL DEFAULT 0,
+		remain_after   INTEGER NOT NULL DEFAULT 0
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_review_log_item ON review_log(item_id, id)`,
 	`CREATE INDEX IF NOT EXISTS idx_review_log_time ON review_log(reviewed_at)`,
@@ -153,12 +160,22 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
-	// 旧库升级：examples.match
-	var col int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('examples') WHERE name='match'`).Scan(&col)
-	if col == 0 {
-		if _, err := s.db.Exec(`ALTER TABLE examples ADD COLUMN match TEXT NOT NULL DEFAULT ''`); err != nil {
-			return fmt.Errorf("migrate examples.match: %w", err)
+	// 旧库补列
+	for _, c := range [][3]string{
+		{"examples", "match", "TEXT NOT NULL DEFAULT ''"},
+		{"items", "again_today", "INTEGER NOT NULL DEFAULT 0"},
+		{"items", "remain_today", "INTEGER NOT NULL DEFAULT 0"},
+		{"review_log", "again_before", "INTEGER NOT NULL DEFAULT 0"},
+		{"review_log", "remain_before", "INTEGER NOT NULL DEFAULT 0"},
+		{"review_log", "again_after", "INTEGER NOT NULL DEFAULT 0"},
+		{"review_log", "remain_after", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		var n int
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?`, c[0], c[1]).Scan(&n)
+		if n == 0 {
+			if _, err := s.db.Exec(`ALTER TABLE ` + c[0] + ` ADD COLUMN ` + c[1] + ` ` + c[2]); err != nil {
+				return fmt.Errorf("migrate %s.%s: %w", c[0], c[1], err)
+			}
 		}
 	}
 	raw, _ := json.Marshal(DefaultSettings())
@@ -283,7 +300,9 @@ type Item struct {
 	Examples      []Example    `json:"examples,omitempty"`
 	CreatedAt     string       `json:"created_at"`
 	UpdatedAt     string       `json:"updated_at"`
-	SentenceMatch string       `json:"sentence_match,omitempty"` // 表达在主例句里的实际形式
+	SentenceMatch string       `json:"sentence_match,omitempty"`
+	AgainToday    bool         `json:"again_today"`
+	RemainToday   int          `json:"remain_today"`
 }
 
 // State 返回词条的排程状态。
@@ -381,7 +400,7 @@ const itemCols = `i.id, i.language, i.type, i.expression, i.meaning, i.ipa, i.no
 	i.status, i.ease, i.interval, i.repetitions, i.lapses, i.due, i.last_reviewed, i.review_count,
 	i.created_at, i.updated_at,
 	s.id, s.text, s.translation, s.source, s.created_at,
-	em.match`
+	em.match, i.again_today, i.remain_today`
 
 const itemFrom = ` FROM items i LEFT JOIN sentences s ON s.id = i.sentence_id
 	LEFT JOIN examples em ON em.item_id = i.id AND em.sentence_id = i.sentence_id `
@@ -390,15 +409,17 @@ func scanItem(row interface{ Scan(dest ...any) error }) (*Item, error) {
 	var it Item
 	var sid sql.NullInt64
 	var stext, strans, ssrc, screated, smatch sql.NullString
+	var again, remain int
 	err := row.Scan(
 		&it.ID, &it.Language, &it.Type, &it.Expression, &it.Meaning, &it.IPA, &it.Note, &it.Tags,
 		&it.Status, &it.Ease, &it.Interval, &it.Repetitions, &it.Lapses, &it.Due, &it.LastReviewed, &it.ReviewCount,
 		&it.CreatedAt, &it.UpdatedAt,
-		&sid, &stext, &strans, &ssrc, &screated, &smatch,
+		&sid, &stext, &strans, &ssrc, &screated, &smatch, &again, &remain,
 	)
 	if err != nil {
 		return nil, err
 	}
+	it.AgainToday, it.RemainToday = again != 0, remain
 	if sid.Valid {
 		it.Sentence = &Sentence{ID: sid.Int64, Text: stext.String, Translation: strans.String, Source: ssrc.String, CreatedAt: screated.String}
 		it.SentenceMatch = smatch.String
@@ -942,7 +963,8 @@ func (s *Store) SetStatus(id int64, st sched.Status) (*Item, error) {
 		return nil, fmt.Errorf("%w: 未知状态 %q", ErrInvalid, st)
 	}
 	now := s.now()
-	_, err := s.db.Exec(`UPDATE items SET status=?, due=CASE WHEN ?='learning' THEN CASE WHEN due='' THEN ? ELSE due END ELSE due END, updated_at=? WHERE id=?`,
+	_, err := s.db.Exec(`UPDATE items SET status=?, again_today=0, remain_today=0,
+		due=CASE WHEN ?='learning' THEN CASE WHEN due='' THEN ? ELSE due END ELSE due END, updated_at=? WHERE id=?`,
 		string(st), string(st), now.Format(sched.DateLayout), now.Format(time.RFC3339), id)
 	if err != nil {
 		return nil, err
@@ -953,7 +975,7 @@ func (s *Store) SetStatus(id int64, st sched.Status) (*Item, error) {
 // ResetItem 重置学习进度。
 func (s *Store) ResetItem(id int64, cfg sched.Config) (*Item, error) {
 	st := cfg.NewState()
-	_, err := s.db.Exec(`UPDATE items SET status=?, ease=?, interval=0, repetitions=0, lapses=0, due='', last_reviewed='', review_count=0, updated_at=? WHERE id=?`,
+	_, err := s.db.Exec(`UPDATE items SET status=?, ease=?, interval=0, repetitions=0, lapses=0, due='', last_reviewed='', review_count=0, again_today=0, remain_today=0, updated_at=? WHERE id=?`,
 		string(st.Status), st.Ease, s.now().Format(time.RFC3339), id)
 	if err != nil {
 		return nil, err
@@ -969,4 +991,21 @@ func (s *Store) MakeDue(id int64) (*Item, error) {
 		return nil, err
 	}
 	return s.GetItem(id)
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// DaysUntil due 距 base 的天数（日期字符串）。
+func DaysUntil(due, base string) int {
+	d, err1 := time.Parse(sched.DateLayout, due)
+	b, err2 := time.Parse(sched.DateLayout, base)
+	if err1 != nil || err2 != nil {
+		return 0
+	}
+	return int(math.Round(d.Sub(b).Hours() / 24))
 }

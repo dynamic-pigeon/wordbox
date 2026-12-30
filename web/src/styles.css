@@ -1899,3 +1899,9 @@ textarea.input {
   height: 26px;
   margin: -2px -4px 0 0;
 }
+
+/* 新词卡片：蓝色描边区分 */
+.study-card.is-new {
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
