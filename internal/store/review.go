@@ -32,9 +32,10 @@ func dayOf(ts string) string {
 // SessionItem 队列里的一张卡。
 type SessionItem struct {
 	Item
-	Kind    string        `json:"kind"`  // review | new
-	First   bool          `json:"first"` // 今天第一次出现
-	Preview sched.Preview `json:"preview"`
+	Kind           string        `json:"kind"`  // review | new
+	First          bool          `json:"first"` // 今天第一次出现
+	Preview        sched.Preview `json:"preview"`
+	OriginInterval int           `json:"origin_interval"` // 进入今天时的长期间隔：当天答错会把 interval 清零，这里保留原值供前端算记忆持久度
 }
 
 // LastLog 最近一次评价（供撤销）。
@@ -53,12 +54,13 @@ type Session struct {
 	Done    int            `json:"done"` // 今天已完成的词条数
 	Grades  map[string]int `json:"grades"`
 	LastLog *LastLog       `json:"last_log,omitempty"`
+	Sched   sched.Config   `json:"sched"` // 补齐默认值后的算法参数；前端用 relearn_steps / fuzzy_factor 算当天再练间隔
 }
 
 func (s *Store) Session(st Settings, today string) (*Session, error) {
 	cfg := st.Sched
 	now := s.now()
-	sess := &Session{Today: today, Items: []SessionItem{}, Grades: map[string]int{"know": 0, "fuzzy": 0, "unknown": 0}}
+	sess := &Session{Today: today, Items: []SessionItem{}, Grades: map[string]int{"know": 0, "fuzzy": 0, "unknown": 0}, Sched: cfg.Normalized()}
 	if err := s.resetStaleAgain(today); err != nil {
 		return nil, err
 	}
@@ -79,6 +81,16 @@ func (s *Store) Session(st Settings, today string) (*Session, error) {
 	reviewed, newLearned, err := s.reviewedToday(today)
 	if err != nil {
 		return nil, err
+	}
+	origins, err := s.originIntervals(today)
+	if err != nil {
+		return nil, err
+	}
+	originOf := func(it Item) int {
+		if iv, ok := origins[it.ID]; ok {
+			return iv
+		}
+		return it.Interval
 	}
 	if err := s.count(&sess.Done, `SELECT COUNT(DISTINCT item_id) FROM review_log WHERE substr(reviewed_at,1,10)=?
 		AND item_id NOT IN (SELECT id FROM items WHERE again_today=1)`, today); err != nil {
@@ -108,7 +120,7 @@ func (s *Store) Session(st Settings, today string) (*Session, error) {
 		budget -= len(due)
 	}
 	for _, it := range append(append([]Item{}, relearn...), due...) {
-		sess.Items = append(sess.Items, SessionItem{Item: it, Kind: "review", First: !reviewed[it.ID], Preview: PreviewFor(cfg, it, now, today)})
+		sess.Items = append(sess.Items, SessionItem{Item: it, Kind: "review", First: !reviewed[it.ID], Preview: PreviewFor(cfg, it, now, today), OriginInterval: originOf(it)})
 	}
 	sess.Reviews = len(sess.Items)
 
@@ -123,10 +135,30 @@ func (s *Store) Session(st Settings, today string) (*Session, error) {
 		}
 		sess.New = len(fresh)
 		for _, it := range fresh {
-			sess.Items = append(sess.Items, SessionItem{Item: it, Kind: "new", First: true, Preview: PreviewFor(cfg, it, now, today)})
+			sess.Items = append(sess.Items, SessionItem{Item: it, Kind: "new", First: true, Preview: PreviewFor(cfg, it, now, today), OriginInterval: originOf(it)})
 		}
 	}
 	return sess, nil
+}
+
+// originIntervals 今天已答过的词在第一答之前的长期间隔（interval_before）。
+func (s *Store) originIntervals(today string) (map[int64]int, error) {
+	rows, err := s.db.Query(`SELECT item_id, interval_before FROM review_log
+		WHERE substr(reviewed_at,1,10)=? AND id IN (SELECT MIN(id) FROM review_log WHERE substr(reviewed_at,1,10)=? GROUP BY item_id)`, today, today)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	m := map[int64]int{}
+	for rows.Next() {
+		var id int64
+		var iv int
+		if err := rows.Scan(&id, &iv); err != nil {
+			return nil, err
+		}
+		m[id] = iv
+	}
+	return m, rows.Err()
 }
 
 func (s *Store) reviewedToday(today string) (map[int64]bool, int, error) {

@@ -579,3 +579,30 @@ func TestSameDayMechanics(t *testing.T) {
 		}
 	}
 }
+
+// 当天答错会把 interval 清零，队列里要保留进入今天时的长期间隔供前端算记忆持久度；算法参数也要一并返回。
+func TestSessionOriginIntervalAndSched(t *testing.T) {
+	s := openTest(t)
+	defer s.Close()
+	cfg := sched.DefaultConfig()
+	if _, err := s.AddPayload(Payload{Sentences: []SentencePack{{Items: []ItemInput{{Expression: "mature"}}}}}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	// 伪装成一个成熟词：间隔 60 天
+	if _, err := s.db.Exec(`UPDATE items SET status='learning', interval=60 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Review(1, sched.GradeUnknown, cfg, s.Now()); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := s.Session(DefaultSettings(), s.Today())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sess.Items) != 1 || sess.Items[0].Interval != 0 || sess.Items[0].OriginInterval != 60 {
+		t.Fatalf("origin interval should survive the lapse: %+v", sess.Items)
+	}
+	if sess.Sched.RelearnSteps != 2 || sess.Sched.FuzzyFactor != 0.5 {
+		t.Fatalf("sched should be returned normalized: %+v", sess.Sched)
+	}
+}

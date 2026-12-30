@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
-import type { Grade, Item, Session, SessionItem } from '../types'
-import { speak } from '../utils'
+import type { Grade, Item, SchedConfig, Session, SessionItem } from '../types'
+import { speak, strength } from '../utils'
 import { Empty, Highlight, Keys, SpeakButton, TypeBadge } from '../components/Bits'
 import { Icon } from '../components/Icon'
 import { ProgressRing } from '../components/ProgressRing'
@@ -24,7 +24,70 @@ const GRADE_TEXT: Record<'new' | 'review', Record<Grade, string>> = {
   new: { know: '认识', fuzzy: '不确定', unknown: '不认识' },
   review: { know: '认识', fuzzy: '模糊', unknown: '忘记' },
 }
-const REQUEUE_GAP: Record<Grade, number> = { unknown: 3, fuzzy: 8, know: 0 }
+/** 当天再练的间隔（单位：中间隔几张别的词）。把长期算法（SM-2 改良）的规则原样套到当天队列上：
+ *  - 不认识 → 回到最短间隔（长期算法里 interval 清零、今天再练）
+ *  - 认识但还剩次数 → 第一次 FIRST_GAP（相当于 FirstInterval），之后每次 ×EF（相当于 interval × ease）
+ *  - 模糊 → 认识的间隔 × fuzzy_factor（和长期算法一致）
+ *  - 整体 × (1 + 记忆持久度)：长期记忆越牢的词重学越快，当天盯得越松 */
+const MIN_GAP = 2
+const FIRST_GAP = 6
+
+function requeueGap(grade: Grade, cur: SessionItem, after: Item, cfg: SchedConfig): number {
+  const scale = 1 + strength(cur.origin_interval)
+  const correct = Math.max(0, cfg.relearn_steps - after.remain_today) // 今天已答对几次
+  const know = FIRST_GAP * scale * Math.pow(after.ease, Math.max(0, correct - 1))
+  const gap = grade === 'unknown' ? MIN_GAP * scale : grade === 'fuzzy' ? know * cfg.fuzzy_factor : know
+  return Math.max(1, Math.round(gap))
+}
+
+/** 硬规则（默默背单词式）：同一个词不连续出现两次。下一张恰好是刚答的词时，和后面第一张不同的词换位；只剩它自己就没办法。 */
+function avoidImmediateRepeat(q: SessionItem[], next: number, justSeen: number): SessionItem[] {
+  const cur = q[next]
+  if (!cur || cur.id !== justSeen) return q
+  const swapWith = q.findIndex((it, i) => i > next && it.id !== justSeen)
+  if (swapWith < 0) return q
+  const nq = q.slice()
+  nq[next] = q[swapWith]
+  nq[swapWith] = cur
+  return nq
+}
+
+/** /api/session 返回前、以及旧版服务端没带 sched 时的兜底 */
+const DEFAULT_SCHED: SchedConfig = { default_ease: 2.5, min_ease: 1.3, max_ease: 3, first_interval: 1, second_factor: 2, fuzzy_factor: 0.5, max_interval: 365, relearn_steps: 2 }
+
+const SESSION_KEY = 'wordbox.session'
+
+/** 学习进度只存"还没轮到的词的顺序"。词本身、是否再练、按钮预览都以下次 /api/session 返回的为准，这里只存 id。 */
+interface SavedSession {
+  today: string
+  ids: number[]
+}
+
+function loadSavedSession(): SavedSession | null {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY)
+    return raw ? (JSON.parse(raw) as SavedSession) : null
+  } catch {
+    return null
+  }
+}
+
+/** 把服务端重新算出来的队列按上次离开时的顺序排回去：上次之后在别处已处理掉的词自动丢掉，新出现的排到末尾。 */
+function restoreOrder(items: SessionItem[], saved: SavedSession | null, today: string): SessionItem[] {
+  if (!saved || saved.today !== today || saved.ids.length === 0) return items
+  const byId = new Map(items.map((it) => [it.id, it]))
+  const seen = new Set<number>()
+  const head: SessionItem[] = []
+  for (const id of saved.ids) {
+    const it = byId.get(id)
+    if (it && !seen.has(id)) {
+      seen.add(id)
+      head.push(it)
+    }
+  }
+  if (head.length === 0) return items
+  return [...head, ...items.filter((it) => !seen.has(it.id))]
+}
 
 export function Study({ navigate }: { navigate: (p: string) => void }) {
   const [queue, setQueue] = useState<SessionItem[]>([])
@@ -37,15 +100,21 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
   const [undo, setUndo] = useState<UndoEntry[]>([])
   const [busy, setBusy] = useState(false)
   const [autoSpeak, setAutoSpeak] = useLocalStorage<boolean>('wordbox.autospeak', true)
+  const [today, setToday] = useState('')
+  const [sched, setSched] = useState<SchedConfig>(DEFAULT_SCHED)
   const idxRef = useRef(0)
   idxRef.current = idx
 
-  const load = useCallback(async () => {
+  /** resume：按上次离开时的顺序接着学；撤销到开头时传 false，让被撤销的词按服务端顺序回到队首。 */
+  const load = useCallback(async (resume = true) => {
     setLoading(true)
     setErr('')
     try {
       const s = await api.get<Session>('/api/session')
-      setQueue(s.items)
+      const items = restoreOrder(s.items, resume ? loadSavedSession() : null, s.today)
+      setToday(s.today)
+      setSched({ ...DEFAULT_SCHED, ...s.sched })
+      setQueue(items)
       setIdx(0)
       setPhase('ask')
       setCounts({ know: s.grades?.know ?? 0, fuzzy: s.grades?.fuzzy ?? 0, unknown: s.grades?.unknown ?? 0 })
@@ -66,6 +135,17 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
     void load()
   }, [load])
 
+  // 离开后回来还停在同一个词上：每次队列或位置变化就记下还没轮到的词的顺序
+  useEffect(() => {
+    if (loading || err) return
+    try {
+      const snapshot: SavedSession = { today, ids: queue.slice(idx).map((it) => it.id) }
+      localStorage.setItem(SESSION_KEY, JSON.stringify(snapshot))
+    } catch {
+      /* ignore */
+    }
+  }, [queue, idx, loading, err, today])
+
   const current = queue[idx] ?? null
   const finished = !loading && !err && idx >= queue.length
   const remaining = queue.length - idx
@@ -84,12 +164,11 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
           grade: g,
         })
         const again = res.again
-        const pos = idxRef.current + 1 + REQUEUE_GAP[g]
+        const pos = idxRef.current + 1 + requeueGap(g, current, res.item, sched)
         setQueue((q) => {
-          if (!again) return q
           const nq = q.slice()
-          nq.splice(Math.min(pos, nq.length), 0, { ...current, ...res.item, preview: res.preview, kind: 'review', first: false })
-          return nq
+          if (again) nq.splice(Math.min(pos, nq.length), 0, { ...current, ...res.item, preview: res.preview, kind: 'review', first: false })
+          return avoidImmediateRepeat(nq, idxRef.current + 1, current.id)
         })
         if (!again) setDone((d) => d + 1)
         setUndo((u) => [...u, { logId: res.log_id, grade: g, itemId: current.id, counted: !again, again }])
@@ -102,7 +181,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
         setBusy(false)
       }
     },
-    [current, phase, busy],
+    [current, phase, busy, sched],
   )
 
   const masterCurrent = useCallback(async () => {
@@ -130,7 +209,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
     try {
       await api.post('/api/review/undo', { id: last.logId })
       if (atStart) {
-        await load()
+        await load(false)
         return
       }
       setQueue((q) => {
