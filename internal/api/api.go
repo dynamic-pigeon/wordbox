@@ -232,6 +232,7 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"username": s.auth.Username(), "via": r.Header.Get("X-Wordbox-Auth"), "version": s.version,
 		"data_dir": filepath.Dir(s.st.Path), "db": s.st.Path,
+		"today": s.st.Today(), // 服务端的学习日：前端所有"今天"都以它为准
 	})
 }
 
@@ -278,15 +279,22 @@ func (s *Server) review(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	// 当天还会再来的词，再抽一句例句给下次出现用
+	// 当天还会再来的词：再抽一句例句给下次出现用，并算好它该插回队列的位置（中间隔几张别的词）
 	var example *store.ShownExample
+	gap := 0
 	if item.AgainToday {
 		if example, err = s.st.RandomExample(req.ItemID); err != nil {
 			fail(w, err)
 			return
 		}
+		origin, err := s.st.OriginInterval(req.ItemID, s.st.Today())
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		gap = sched.RequeueGap(req.Grade, origin, item.Ease, item.RemainToday, st.Sched)
 	}
-	writeJSON(w, 200, map[string]any{"item": item, "log_id": logID, "again": item.AgainToday,
+	writeJSON(w, 200, map[string]any{"item": item, "log_id": logID, "again": item.AgainToday, "gap": gap,
 		"preview": store.PreviewFor(st.Sched, *item, s.st.Now(), s.st.Today()), "example": example})
 }
 

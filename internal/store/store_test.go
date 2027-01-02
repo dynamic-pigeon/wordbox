@@ -2,10 +2,12 @@ package store
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"wordbox/internal/sched"
 )
@@ -29,7 +31,7 @@ var payload = `{
         {"type": "pattern", "expression": "It is not until ... that ...", "meaning": "句型：直到……才……"},
         {"type": "phrase", "expression": "turn to sb/sth for sth", "meaning": "向……寻求……"},
         {"type": "word", "expression": "bailout", "meaning": "n. 紧急纾困", "ipa": "/ˈbeɪlaʊt/"},
-        {"type": "word", "expression": "exhaust", "meaning": "v. 耗尽"}
+        {"type": "单词", "expression": "exhaust", "meaning": "v. 耗尽"}
       ]
     }
   ]
@@ -184,43 +186,6 @@ func TestReviewFlowAndUndo(t *testing.T) {
 	}
 }
 
-func TestDailyLimits(t *testing.T) {
-	s := openTest(t)
-	for i := 0; i < 5; i++ {
-		_, err := s.AddPayload(Payload{Sentences: []SentencePack{{Items: []ItemInput{{Expression: "word" + string(rune('a'+i)), Meaning: "x"}}}}}, sched.DefaultConfig())
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	st := DefaultSettings()
-	st.DailyNew = 2
-	sess, _ := s.Session(st, s.Today())
-	if sess.New != 2 {
-		t.Fatalf("daily_new limit ignored: %d", sess.New)
-	}
-	// 模糊 → 当天再来一次；认识 → 完成
-	for _, it := range sess.Items {
-		_, _, err := s.Review(it.ID, sched.GradeFuzzy, st.Sched, s.Now())
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	sess, _ = s.Session(st, s.Today())
-	if len(sess.Items) != 2 || sess.New != 0 {
-		t.Fatalf("fuzzy items should stay in queue: %+v", sess)
-	}
-	for _, it := range sess.Items {
-		it2, _, err := s.Review(it.ID, sched.GradeKnow, st.Sched, s.Now())
-		if err != nil || it2.AgainToday {
-			t.Fatalf("got %+v, %v", it2, err)
-		}
-	}
-	sess, _ = s.Session(st, s.Today())
-	if len(sess.Items) != 0 {
-		t.Fatalf("queue should be empty, got %d", len(sess.Items))
-	}
-}
-
 func TestExportImportRoundTrip(t *testing.T) {
 	a := openTest(t)
 	var p Payload
@@ -292,6 +257,11 @@ func TestUpdateDeleteAndValidation(t *testing.T) {
 	if it.Status != sched.StatusLearning || it.Due != s.Today() {
 		t.Fatalf("make due: %+v", it)
 	}
+	// 列表按"今天到期"筛（学习日以服务端为准）：只有安排到今天的 alpha
+	due, dueTotal, _ := s.ListItems(ItemFilter{Status: "due"})
+	if dueTotal != 1 || len(due) != 1 || due[0].ID != alpha {
+		t.Fatalf("due list = %d/%d %+v", len(due), dueTotal, due)
+	}
 	if _, _, err := s.Review(9999, sched.GradeKnow, sched.DefaultConfig(), s.Now()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("want not found, got %v", err)
 	}
@@ -308,7 +278,9 @@ func TestUpdateDeleteAndValidation(t *testing.T) {
 	if total != 1 || len(items) != 1 {
 		t.Fatalf("list = %d/%d", len(items), total)
 	}
-	// Normalize 边界
+}
+
+func TestNormalize(t *testing.T) {
 	for in, want := range map[string]string{"  Take  It into Account. ": "take it into account", "“resilient”": "resilient", "well-known": "well-known"} {
 		if got := Normalize(in); got != want {
 			t.Errorf("normalize(%q) = %q, want %q", in, got, want)
@@ -414,9 +386,64 @@ func TestDailyTotalCap(t *testing.T) {
 	}
 }
 
-func TestDeleteExampleAndExtractedFrom(t *testing.T) {
+// 每日复习上限：到期复习超出上限时顺延到以后。
+func TestDailyReviewCap(t *testing.T) {
 	s := openTest(t)
-	defer s.Close()
+	cfg := sched.DefaultConfig()
+	for _, w := range []string{"a", "b", "c"} {
+		if _, err := s.AddPayload(Payload{Sentences: []SentencePack{{Items: []ItemInput{{Expression: w}}}}}, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 三个词今天认识 → 明天到期
+	for id := int64(1); id <= 3; id++ {
+		if _, _, err := s.Review(id, sched.GradeKnow, cfg, s.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tomorrow := AddDays(s.Today(), 1)
+	st := DefaultSettings()
+	if sess, _ := s.Session(st, tomorrow); sess.Reviews != 3 {
+		t.Fatalf("setup: want 3 reviews due tomorrow, got %+v", sess)
+	}
+	st.DailyReview = 2
+	sess, _ := s.Session(st, tomorrow)
+	if sess.Reviews != 2 || len(sess.Items) != 2 {
+		t.Fatalf("daily_review cap ignored: %+v", sess)
+	}
+}
+
+// 进入当天时的长期间隔要从当天的第一条复习记录里取：答错会把 interval 清零，原值不能丢。
+func TestOriginInterval(t *testing.T) {
+	s := openTest(t)
+	cfg := sched.DefaultConfig()
+	if _, err := s.AddPayload(Payload{Sentences: []SentencePack{{Items: []ItemInput{{Expression: "mature"}}}}}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	// 伪装成一个成熟词：间隔 60 天
+	if _, err := s.db.Exec(`UPDATE items SET status='learning', interval=60 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	today := s.Today()
+	if iv, err := s.OriginInterval(1, today); err != nil || iv != 60 {
+		t.Fatalf("before any press: %d %v", iv, err)
+	}
+	if _, _, err := s.Review(1, sched.GradeUnknown, cfg, s.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if it, _ := s.GetItem(1); it.Interval != 0 {
+		t.Fatalf("lapse should zero the interval: %+v", it)
+	}
+	if iv, err := s.OriginInterval(1, today); err != nil || iv != 60 {
+		t.Fatalf("origin interval should survive the lapse: %d %v", iv, err)
+	}
+	if _, err := s.OriginInterval(999, today); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing item: %v", err)
+	}
+}
+
+func TestDeleteExample(t *testing.T) {
+	s := openTest(t)
 	cfg := sched.DefaultConfig()
 	if _, err := s.AddPayload(Payload{Sentences: []SentencePack{
 		{Text: "He ended up paying the bill.", Items: []ItemInput{{Expression: "end up", Meaning: "最终（做某事）"}}},
@@ -440,6 +467,9 @@ func TestDeleteExampleAndExtractedFrom(t *testing.T) {
 	// 删除主例句：顺延到下一条，原句无人引用则一并删除
 	if _, err := s.DeleteExampleByID(first.ID); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := s.DeleteExampleByID(first.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleting twice should be not found, got %v", err)
 	}
 	it, _ = s.GetItemByExpression("en", "end up")
 	if len(it.Examples) != 2 || it.Sentence == nil || it.Sentence.ID == first.SentenceID {
@@ -477,8 +507,10 @@ func TestDeleteExampleAndExtractedFrom(t *testing.T) {
 	if err != nil || len(ex.Examples) == 0 || ex.Examples[len(ex.Examples)-1].Match != "took ... into account" {
 		t.Fatalf("export lost match: %v %+v", err, ex)
 	}
+}
 
-	// 词条必须取自原句的校验
+// 词条必须取自原句的校验
+func TestExtractedFrom(t *testing.T) {
 	cases := []struct {
 		sentence, expr string
 		ok             bool
@@ -576,33 +608,6 @@ func TestSameDayMechanics(t *testing.T) {
 	}
 }
 
-// 当天答错会把 interval 清零，队列里要保留进入今天时的长期间隔供前端算记忆持久度；算法参数也要一并返回。
-func TestSessionOriginIntervalAndSched(t *testing.T) {
-	s := openTest(t)
-	defer s.Close()
-	cfg := sched.DefaultConfig()
-	if _, err := s.AddPayload(Payload{Sentences: []SentencePack{{Items: []ItemInput{{Expression: "mature"}}}}}, cfg); err != nil {
-		t.Fatal(err)
-	}
-	// 伪装成一个成熟词：间隔 60 天
-	if _, err := s.db.Exec(`UPDATE items SET status='learning', interval=60 WHERE id=1`); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := s.Review(1, sched.GradeUnknown, cfg, s.Now()); err != nil {
-		t.Fatal(err)
-	}
-	sess, err := s.Session(DefaultSettings(), s.Today())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(sess.Items) != 1 || sess.Items[0].Interval != 0 || sess.Items[0].OriginInterval != 60 {
-		t.Fatalf("origin interval should survive the lapse: %+v", sess.Items)
-	}
-	if sess.Sched.RelearnSteps != 2 || sess.Sched.FuzzyFactor != 0.5 {
-		t.Fatalf("sched should be returned normalized: %+v", sess.Sched)
-	}
-}
-
 // 学习卡片显示的例句由服务端从该词全部例句里随机挑；再练时 POST /api/review 也会再抽一句。
 func TestSessionPicksRandomExample(t *testing.T) {
 	s := openTest(t)
@@ -635,5 +640,234 @@ func TestSessionPicksRandomExample(t *testing.T) {
 	}
 	if sess, _ := s.Session(DefaultSettings(), s.Today()); sess.Items[0].Examples != nil {
 		t.Fatalf("session should not ship every example, only the pick: %+v", sess.Items[0].Examples)
+	}
+}
+
+// 复习记录按实际复习算：一个词一次学习只记第一次评价；当天再练的重复按键只用于撤销，不进记录、
+// 不计入复习次数和统计，跨天后被删除。
+func TestLogsKeepFirstPressPerDay(t *testing.T) {
+	s := openTest(t)
+	cfg := sched.DefaultConfig()
+	st := DefaultSettings()
+	if _, err := s.AddPayload(Payload{Sentences: []SentencePack{{Items: []ItemInput{{Expression: "bailout"}}}}}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	today := s.Today()
+	tomorrow := AddDays(today, 1)
+	raw := func() int {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM review_log WHERE item_id=1`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// 不认识 → 认识 → 认识：三次按键，一次学习
+	for _, g := range []sched.Grade{sched.GradeUnknown, sched.GradeKnow} {
+		if _, _, err := s.Review(1, g, cfg, s.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, lastID, err := s.Review(1, sched.GradeKnow, cfg, s.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw() != 3 {
+		t.Fatalf("same-day presses should each be logged for undo: %d", raw())
+	}
+	logs, err := s.Logs(1, 10)
+	if err != nil || len(logs) != 1 || logs[0].Grade != sched.GradeUnknown {
+		t.Fatalf("review record should be the first press only: %+v %v", logs, err)
+	}
+	it, _ := s.GetItem(1)
+	if it.ReviewCount != 1 {
+		t.Fatalf("review_count should count actual reviews, got %d", it.ReviewCount)
+	}
+	// 撤销最后一次再练：记录与次数不变
+	if _, err := s.Undo(lastID); err != nil {
+		t.Fatal(err)
+	}
+	if it, _ = s.GetItem(1); it.ReviewCount != 1 || raw() != 2 {
+		t.Fatalf("undo of a re-press must not touch review_count: %+v raw=%d", it, raw())
+	}
+	// 统计按实际复习算
+	d, err := s.Dashboard(st, today)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last := d.Daily[len(d.Daily)-1]; last.Date != today || last.Count != 1 {
+		t.Fatalf("today's heatmap should count 1 review: %+v", last)
+	}
+	stats, err := s.Stats(st, today)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := stats.DailyGrades[len(stats.DailyGrades)-1]
+	if stats.TotalReviews != 1 || last.Know != 0 || last.Unknown != 1 || stats.Grades30["unknown"] != 1 || stats.Grades30["know"] != 0 {
+		t.Fatalf("stats should follow actual reviews: total=%d today=%+v grades30=%+v", stats.TotalReviews, last, stats.Grades30)
+	}
+	// 跨天：第一次评价的记录保留，再练的记录删除
+	first := logs[0].ID
+	if _, err := s.Session(st, tomorrow); err != nil {
+		t.Fatal(err)
+	}
+	if raw() != 1 {
+		t.Fatalf("re-press records should be deleted after the day: %d", raw())
+	}
+	if logs, _ = s.Logs(1, 10); len(logs) != 1 || logs[0].ID != first {
+		t.Fatalf("first press must survive: %+v", logs)
+	}
+}
+
+// 学习日从凌晨 4 点开始：0~4 点的复习算前一天，到期日按学习日算；"当天再练"标记到次日 4 点才清。
+func TestDayStartsAtFour(t *testing.T) {
+	s := openTest(t)
+	cfg := sched.DefaultConfig()
+	st := DefaultSettings()
+	night := time.Date(2027, 1, 3, 2, 0, 0, 0, time.Local) // 凌晨 2 点 → 学习日 01-02
+	s.now = func() time.Time { return night }
+	if _, err := s.AddPayload(Payload{Sentences: []SentencePack{{Items: []ItemInput{{Expression: "alpha"}, {Expression: "beta"}}}}}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if s.Today() != "2027-01-02" {
+		t.Fatalf("02:00 should belong to the previous learning day, got %s", s.Today())
+	}
+	it, _, err := s.Review(1, sched.GradeKnow, cfg, s.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it.Due != "2027-01-03" {
+		t.Fatalf("due should be learning day + 1, got %s", it.Due)
+	}
+	if logs, _ := s.Logs(1, 10); len(logs) != 1 || logs[0].Day != "2027-01-02" {
+		t.Fatalf("log should be filed under the learning day: %+v", logs)
+	}
+	if _, _, err := s.Review(2, sched.GradeUnknown, cfg, s.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// 凌晨：两个词都算 01-02 的；beta 还要今天再练
+	sess, err := s.Session(st, "2027-01-02")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Done != 1 || len(sess.Items) != 1 || sess.Items[0].ID != 2 || !sess.Items[0].AgainToday {
+		t.Fatalf("night session = %+v", sess)
+	}
+	// 4 点后：新的一天，alpha 到期，beta 的再练标记清掉
+	s.now = func() time.Time { return night.Add(2*time.Hour + 30*time.Minute) }
+	if s.Today() != "2027-01-03" {
+		t.Fatalf("04:30 should start a new learning day, got %s", s.Today())
+	}
+	sess, err = s.Session(st, "2027-01-03")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sess.Items) != 2 {
+		t.Fatalf("04:30 session = %+v", sess.Items)
+	}
+	for _, si := range sess.Items {
+		if si.Kind != "review" || !si.First || si.AgainToday {
+			t.Fatalf("new day should treat both as fresh reviews: %+v", si)
+		}
+	}
+	if sess.Done != 0 || sess.Grades["know"] != 0 || sess.Grades["unknown"] != 0 {
+		t.Fatalf("counts should reset with the day: done=%d grades=%+v", sess.Done, sess.Grades)
+	}
+}
+
+// 旧库（review_log 没有 day 列）打开时补列并按 reviewed_at 回填学习日，复习次数按新口径重算；
+// 以前各天再练的重复记录在启动时清理。
+func TestMigrateOldReviewLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE review_log (
+		id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL, grade TEXT NOT NULL,
+		ease_before REAL NOT NULL, interval_before INTEGER NOT NULL, reps_before INTEGER NOT NULL, lapses_before INTEGER NOT NULL,
+		status_before TEXT NOT NULL, due_before TEXT NOT NULL, ease_after REAL NOT NULL, interval_after INTEGER NOT NULL,
+		reps_after INTEGER NOT NULL, lapses_after INTEGER NOT NULL, status_after TEXT NOT NULL, due_after TEXT NOT NULL,
+		reviewed_at TEXT NOT NULL, again_before INTEGER NOT NULL DEFAULT 0, remain_before INTEGER NOT NULL DEFAULT 0,
+		again_after INTEGER NOT NULL DEFAULT 0, remain_after INTEGER NOT NULL DEFAULT 0)`); err != nil {
+		t.Fatal(err)
+	}
+	// item 1 在学习日 2026-01-02 按了三次（最后一次已是 01-03 凌晨 1 点），item 2 在 2026-01-01 一次；都早于今天
+	for _, r := range [][3]any{
+		{1, "unknown", "2026-01-02T22:00:00+08:00"},
+		{1, "know", "2026-01-02T22:05:00+08:00"},
+		{1, "know", "2026-01-03T01:00:00+08:00"},
+		{2, "know", "2026-01-01T09:00:00+08:00"},
+	} {
+		if _, err := db.Exec(`INSERT INTO review_log(item_id, grade, ease_before, interval_before, reps_before, lapses_before, status_before, due_before,
+			ease_after, interval_after, reps_after, lapses_after, status_after, due_after, reviewed_at)
+			VALUES (?,?,'new',0,0,0,'new','','learning',1,1,0,'learning','2026-01-03',?)`, r[0], r[1], r[2]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 旧版的 review_count 按每次按键累加：item 1 按了 3 次
+	if _, err := db.Exec(schema[1]); err != nil {
+		t.Fatal(err)
+	}
+	for i, rc := range []int{3, 1} {
+		name := string(rune('a' + i))
+		if _, err := db.Exec(`INSERT INTO items(id, language, type, expression, normalized, status, review_count, created_at, updated_at)
+			VALUES (?, 'en', 'word', ?, ?, 'learning', ?, '', '')`, i+1, name, name, rc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	// 复习次数按新口径重算：每个词每天只记第一次评价
+	var rc1, rc2 int
+	_ = s.db.QueryRow(`SELECT review_count FROM items WHERE id=1`).Scan(&rc1)
+	_ = s.db.QueryRow(`SELECT review_count FROM items WHERE id=2`).Scan(&rc2)
+	if rc1 != 1 || rc2 != 1 {
+		t.Fatalf("review_count should be recounted on migration: %d / %d", rc1, rc2)
+	}
+	rows, err := s.db.Query(`SELECT id, day FROM review_log ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got [][2]any
+	for rows.Next() {
+		var id int64
+		var day string
+		if err := rows.Scan(&id, &day); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, [2]any{id, day})
+	}
+	// 凌晨 1 点那次也算 2026-01-02 的再练 → 删除；item 2 的记录保留
+	if len(got) != 2 || got[0][0] != int64(1) || got[0][1] != "2026-01-02" || got[1][0] != int64(4) || got[1][1] != "2026-01-01" {
+		t.Fatalf("after migration: %+v", got)
+	}
+}
+
+// 撤销"太熟了"（学习中标记已掌握）不该动复习次数：标记时不 +1，撤销时也不 -1。
+func TestUndoMasterKeepsReviewCount(t *testing.T) {
+	s := openTest(t)
+	cfg := sched.DefaultConfig()
+	if _, err := s.AddPayload(Payload{Sentences: []SentencePack{{Items: []ItemInput{{Expression: "alpha"}}}}}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Review(1, sched.GradeKnow, cfg, s.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if it, _ := s.GetItem(1); it.ReviewCount != 1 {
+		t.Fatalf("setup: review_count = %d", it.ReviewCount)
+	}
+	s.now = func() time.Time { return time.Now().AddDate(0, 0, 1) } // 第二天第一次出现就点"太熟了"
+	m, logID, err := s.MasterFromStudy(1, s.Now())
+	if err != nil || m.ReviewCount != 1 {
+		t.Fatalf("master should not count as a review: %+v %v", m, err)
+	}
+	if it, err := s.Undo(logID); err != nil || it.ReviewCount != 1 || it.Status != sched.StatusLearning {
+		t.Fatalf("undo master must keep review_count: %+v %v", it, err)
 	}
 }

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useId, type ReactNode } from 'react'
 
 export function ProgressRing({
   value,
@@ -13,6 +13,8 @@ export function ProgressRing({
   stroke?: number
   children?: ReactNode
 }) {
+  // SVG 里的 id 是整个页面唯一的，按实例生成
+  const gradId = useId().replace(/[^a-zA-Z0-9]/g, '')
   const r = (size - stroke) / 2
   const c = 2 * Math.PI * r
   const p = max > 0 ? Math.min(1, value / max) : 0
@@ -20,7 +22,7 @@ export function ProgressRing({
     <div className="ring" style={{ width: size, height: size }}>
       <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
         <defs>
-          <linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
+          <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="1">
             <stop offset="0%" style={{ stopColor: 'var(--blue)' }} />
             <stop offset="100%" style={{ stopColor: 'var(--purple)' }} />
           </linearGradient>
@@ -32,7 +34,7 @@ export function ProgressRing({
           r={r}
           className="ring-value"
           strokeWidth={stroke}
-          stroke="url(#ringGrad)"
+          stroke={`url(#${gradId})`}
           strokeDasharray={c}
           strokeDashoffset={c * (1 - p)}
           transform={`rotate(-90 ${size / 2} ${size / 2})`}

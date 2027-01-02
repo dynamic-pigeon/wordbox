@@ -34,6 +34,16 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
   return data as T
 }
 
+/** GET /api/me：当前登录身份与服务端信息。today 是服务端的学习日，前端所有"今天"都以它为准 */
+export interface Me {
+  username: string
+  via: string
+  version: string
+  data_dir: string
+  db: string
+  today: string
+}
+
 export const api = {
   get: <T>(url: string) => request<T>('GET', url),
   post: <T>(url: string, body?: unknown) => request<T>('POST', url, body),
@@ -43,10 +53,19 @@ export const api = {
   login: (username: string, password: string) =>
     request<{ ok: true; username: string }>('POST', '/api/login', { username, password }),
   logout: () => request<{ ok: true }>('POST', '/api/logout'),
-  me: () =>
-    request<{ username: string; via: string; version: string; data_dir: string; db: string }>('GET', '/api/me'),
+  me: () => request<Me>('GET', '/api/me'),
 }
 
 export function exportUrl(format: 'json' | 'csv') {
   return `/api/export?format=${format}`
+}
+
+/** 让浏览器下载一个地址（导出用） */
+export function downloadUrl(url: string) {
+  const a = document.createElement('a')
+  a.href = url
+  a.download = ''
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
 }

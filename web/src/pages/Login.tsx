@@ -1,8 +1,8 @@
 import { FormEvent, useState } from 'react'
 import { api, ApiError } from '../api'
 
-/** 登录页：单用户，用户名 / 密码来自服务端环境变量 */
-export function Login({ onLogin }: { onLogin: () => void }) {
+/** 登录页：单用户，用户名 / 密码来自服务端环境变量。onLogin 登录成功后由 App 确认会话，失败时抛错 */
+export function Login({ onLogin }: { onLogin: () => Promise<void> }) {
   const [username, setUsername] = useState('admin')
   const [password, setPassword] = useState('')
   const [err, setErr] = useState('')
@@ -15,7 +15,7 @@ export function Login({ onLogin }: { onLogin: () => void }) {
     setErr('')
     try {
       await api.login(username.trim(), password)
-      onLogin()
+      await onLogin()
     } catch (e) {
       const msg = e instanceof ApiError ? e.message : '连不上服务器'
       setErr(msg)

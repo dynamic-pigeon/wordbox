@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"wordbox/internal/sched"
@@ -28,6 +29,9 @@ type Store struct {
 	db   *sql.DB
 	Path string
 	now  func() time.Time
+
+	sweepMu sync.Mutex
+	swept   string // 已经清理过复习记录的学习日（见 sweepBefore）
 }
 
 // Open 打开（必要时创建）数据库并建表。
@@ -49,6 +53,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := s.ensureSwept(s.Today()); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -58,12 +66,13 @@ func (s *Store) Close() error { return s.db.Close() }
 // Now 返回当前时间（测试可替换）。
 func (s *Store) Now() time.Time { return s.now() }
 
-// Today 返回今天的日期字符串。
-func (s *Store) Today() string { return s.now().Format(sched.DateLayout) }
+// Today 返回当前学习日的日期字符串（凌晨 4 点前算前一天）。
+func (s *Store) Today() string { return sched.DayOf(s.now()) }
 
 type queryer interface {
 	Query(query string, args ...any) (*sql.Rows, error)
 	QueryRow(query string, args ...any) *sql.Row
+	Exec(query string, args ...any) (sql.Result, error)
 }
 
 var _ queryer = (*sql.DB)(nil)
@@ -115,6 +124,7 @@ var schema = []string{
 	`CREATE TABLE IF NOT EXISTS review_log (
 		id             INTEGER PRIMARY KEY AUTOINCREMENT,
 		item_id        INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+		day            TEXT NOT NULL DEFAULT '',
 		grade          TEXT NOT NULL,
 		ease_before    REAL NOT NULL,
 		interval_before INTEGER NOT NULL,
@@ -145,12 +155,92 @@ func (s *Store) initSchema() error {
 			return fmt.Errorf("init schema: %w", err)
 		}
 	}
+	// 旧库补上 review_log.day（学习日键），按 reviewed_at 回填，再建索引
+	migrated := !s.hasColumn("review_log", "day")
+	if migrated {
+		if _, err := s.db.Exec(`ALTER TABLE review_log ADD COLUMN day TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("migrate review_log.day: %w", err)
+		}
+	}
+	if err := s.backfillLogDays(); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_review_log_day ON review_log(day, item_id, id)`); err != nil {
+		return fmt.Errorf("init schema: %w", err)
+	}
+	if migrated {
+		// 旧版的 review_count 按每次按键累加；按现在的口径（每个词每天只记第一次评价）重算一次
+		if _, err := s.db.Exec(`UPDATE items SET review_count = (
+			SELECT COUNT(*) FROM review_log r
+			WHERE r.item_id=items.id AND r.status_after<>'mastered' AND r.id IN (` + firstPress + `))`); err != nil {
+			return fmt.Errorf("migrate review_count: %w", err)
+		}
+	}
 	// 没有设置记录时写入默认设置
 	raw, _ := json.Marshal(DefaultSettings())
 	if _, err := s.db.Exec(`INSERT OR IGNORE INTO meta(key, value) VALUES ('settings', ?)`, string(raw)); err != nil {
 		return fmt.Errorf("init settings: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) hasColumn(table, col string) bool {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var def sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &def, &pk); err != nil {
+			return false
+		}
+		if name == col {
+			return true
+		}
+	}
+	return false
+}
+
+// backfillLogDays 给没有学习日键的复习记录按 reviewed_at 补上 day。
+func (s *Store) backfillLogDays() error {
+	rows, err := s.db.Query(`SELECT id, reviewed_at FROM review_log WHERE day=''`)
+	if err != nil {
+		return err
+	}
+	type pending struct {
+		id int64
+		ts string
+	}
+	var list []pending
+	for rows.Next() {
+		var p pending
+		if err := rows.Scan(&p.id, &p.ts); err != nil {
+			rows.Close()
+			return err
+		}
+		list = append(list, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, p := range list {
+		if _, err := s.db.Exec(`UPDATE review_log SET day=? WHERE id=?`, logDay(p.ts), p.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// logDay 由复习记录的时间戳（RFC3339）得出学习日键；解析不了就取日期部分。
+func logDay(ts string) string {
+	if t, err := time.Parse(time.RFC3339, ts); err == nil {
+		return sched.DayOf(t)
+	}
+	return dayOf(ts)
 }
 
 // Settings 应用设置。
@@ -720,7 +810,7 @@ func (s *Store) DeleteExample(itemID, sentenceID int64) error {
 	var primary sql.NullInt64
 	if err := tx.QueryRow(`SELECT sentence_id FROM items WHERE id=?`, itemID).Scan(&primary); err != nil {
 		if err == sql.ErrNoRows {
-			return fmt.Errorf("词条 #%d 不存在", itemID)
+			return fmt.Errorf("%w: 词条 #%d 不存在", ErrNotFound, itemID)
 		}
 		return err
 	}
@@ -748,7 +838,7 @@ func (s *Store) DeleteExampleByID(id int64) (int64, error) {
 	var itemID, sentID int64
 	if err := s.db.QueryRow(`SELECT item_id, sentence_id FROM examples WHERE id=?`, id).Scan(&itemID, &sentID); err != nil {
 		if err == sql.ErrNoRows {
-			return 0, fmt.Errorf("例句 #%d 不存在", id)
+			return 0, fmt.Errorf("%w: 例句 #%d 不存在", ErrNotFound, id)
 		}
 		return 0, err
 	}
@@ -759,7 +849,7 @@ func (s *Store) DeleteExampleByID(id int64) (int64, error) {
 type ItemFilter struct {
 	Q      string
 	Type   string
-	Status string
+	Status string // new | learning | mastered | due（今天到期，含逾期；学习日以服务端为准）
 	Sort   string // updated | created | due | expression | ease | interval
 	Limit  int
 	Offset int
@@ -815,7 +905,12 @@ func (s *Store) ListItems(f ItemFilter) ([]Item, int, error) {
 		where = append(where, `i.type=?`)
 		args = append(args, f.Type)
 	}
-	if f.Status != "" && f.Status != "all" {
+	switch {
+	case f.Status == "" || f.Status == "all":
+	case f.Status == "due": // 和首页的"待复习"同一个口径
+		where = append(where, `i.status='learning' AND i.due<>'' AND i.due<=?`)
+		args = append(args, s.Today())
+	default:
 		where = append(where, `i.status=?`)
 		args = append(args, f.Status)
 	}
@@ -959,6 +1054,47 @@ func (s *Store) MakeDue(id int64) (*Item, error) {
 		return nil, err
 	}
 	return s.GetItem(id)
+}
+
+// MasteredPlaceholder 是自动创建的"已掌握"词条的占位释义，合并时会被真实释义覆盖。
+const MasteredPlaceholder = "（已掌握：用户表示早已熟悉）"
+
+// MarkMastered 把一个表达标记为已掌握；不存在则创建一个已掌握的词条，
+// 这样以后 AI 再提交它也只会合并、不会变成新词（相当于"不要再记"）。
+func (s *Store) MarkMastered(lang, expr string) (string, int64, error) {
+	expr = strings.TrimSpace(expr)
+	if expr == "" {
+		return "", 0, fmt.Errorf("%w: 表达为空", ErrInvalid)
+	}
+	if lang == "" {
+		lang = "en"
+	}
+	it, err := s.GetItemByExpression(lang, expr)
+	if errors.Is(err, ErrNotFound) {
+		now := s.now().Format(time.RFC3339)
+		norm := Normalize(expr)
+		if norm == "" {
+			return "", 0, fmt.Errorf("%w: 表达为空", ErrInvalid)
+		}
+		r, err := s.db.Exec(`INSERT INTO items(language, type, expression, normalized, meaning, status, ease, interval, repetitions, lapses, due, last_reviewed, review_count, sentence_id, created_at, updated_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)`,
+			lang, "word", expr, norm, MasteredPlaceholder, string(sched.StatusMastered), 2.5, 0, 0, 0, "", "", 0, now, now)
+		if err != nil {
+			return "", 0, err
+		}
+		id, _ := r.LastInsertId()
+		return "added", id, nil
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	if it.Status == sched.StatusMastered {
+		return "already", it.ID, nil
+	}
+	if _, err := s.SetStatus(it.ID, sched.StatusMastered); err != nil {
+		return "", 0, err
+	}
+	return "updated", it.ID, nil
 }
 
 func boolInt(b bool) int {

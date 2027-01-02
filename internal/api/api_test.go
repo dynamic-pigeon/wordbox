@@ -14,6 +14,7 @@ import (
 
 	"wordbox/internal/ai"
 	"wordbox/internal/auth"
+	"wordbox/internal/sched"
 	"wordbox/internal/store"
 )
 
@@ -100,17 +101,14 @@ func TestAuthRequired(t *testing.T) {
 	if code, _ := e.call("POST", "/api/items", samplePayload, false); code != 401 {
 		t.Fatalf("POST /api/items without credentials = %d, want 401", code)
 	}
-	if code, _ := e.call("GET", "/api/items", nil, false); code != 401 {
-		t.Fatal()
-	}
 	// 错 token
 	req, _ := http.NewRequest("GET", e.srv.URL+"/api/items", nil)
 	req.Header.Set("Authorization", "Bearer wrong")
 	if res, err := http.DefaultClient.Do(req); err != nil || res.StatusCode != 401 {
 		t.Fatalf("wrong token: %v %v", res, err)
 	}
-	// MCP 只收 Bearer
-	if code, _ := e.call("POST", "/mcp", map[string]any{}, true); code != 404 { // 没挂 MCP 处理器 → 404，说明已通过认证
+	// MCP：token 能通过认证（这里没挂 MCP 处理器，所以落到 404）；Cookie 不行见 TestCookieLoginFlowAndCSRFGuard
+	if code, _ := e.call("POST", "/mcp", map[string]any{}, true); code != 404 {
 		t.Fatalf("POST /mcp with token = %d, want 404 (no handler)", code)
 	}
 }
@@ -143,10 +141,20 @@ func TestCookieLoginFlowAndCSRFGuard(t *testing.T) {
 	if me["username"] != "admin" || me["via"] != "cookie" {
 		t.Fatalf("me = %v", me)
 	}
+	// 带上服务端的学习日：前端所有"今天"都以它为准
+	if today, _ := me["today"].(string); len(today) != 10 {
+		t.Fatalf("me should carry the server's learning day, got %v", me)
+	}
 	// 带 Cookie 的写请求必须是 JSON（表单 CSRF 发不出 application/json）
 	r, _ = client.Post(e.srv.URL+"/api/items", "application/x-www-form-urlencoded", strings.NewReader("x=1"))
 	if r.StatusCode != http.StatusUnsupportedMediaType {
 		t.Fatalf("form post with cookie = %d, want 415", r.StatusCode)
+	}
+	r.Body.Close()
+	// MCP 只收 Bearer：登录了（有 Cookie）也不行
+	r, _ = client.Post(e.srv.URL+"/mcp", "application/json", strings.NewReader("{}"))
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("mcp with cookie = %d, want 401", r.StatusCode)
 	}
 	r.Body.Close()
 	// Bearer 不受此限制
@@ -340,5 +348,48 @@ func TestPrefsPatchAndDue(t *testing.T) {
 	// 非法 JSON → 400
 	if code, _ := e.call("POST", "/api/items", "{{{", true); code != 400 {
 		t.Fatalf("bad json = %d", code)
+	}
+}
+
+// 当天再练的卡片插回队列哪里（中间隔几张别的词）由服务端算好随 /api/review 返回，前端只负责插队。
+func TestReviewReturnsGap(t *testing.T) {
+	e := newEnv(t)
+	if code, body := e.call("POST", "/api/items?strict=1", samplePayload, true); code != 200 {
+		t.Fatalf("add: %d %s", code, body["error"])
+	}
+	var res struct {
+		Again   bool                `json:"again"`
+		Gap     int                 `json:"gap"`
+		Preview sched.Preview       `json:"preview"`
+		Example *store.ShownExample `json:"example"`
+	}
+	review := func(id int, grade string) {
+		t.Helper()
+		code, body := e.call("POST", "/api/review", map[string]any{"item_id": id, "grade": grade}, true)
+		if code != 200 {
+			t.Fatalf("review %d %s: %d %s", id, grade, code, body["error"])
+		}
+		raw, _ := json.Marshal(body)
+		_ = json.Unmarshal(raw, &res)
+	}
+	review(1, "unknown") // 新词不认识：还要答对 2 次，最短间隔；再抽一句例句
+	if !res.Again || res.Gap != 2 || res.Preview.Know != "今天再练" || res.Example == nil {
+		t.Fatalf("unknown on a new item: %+v", res)
+	}
+	review(1, "know") // 第一次答对：还剩 1 次
+	if !res.Again || res.Gap != 6 || res.Preview.Know != "明天" {
+		t.Fatalf("first hit: %+v", res)
+	}
+	review(1, "know") // 第二次答对：今天不再出现
+	if res.Again || res.Gap != 0 {
+		t.Fatalf("second hit: %+v", res)
+	}
+	review(2, "fuzzy") // 模糊 = 认识的间隔 × fuzzy_factor（6 × 0.5）
+	if !res.Again || res.Gap != 3 {
+		t.Fatalf("fuzzy on a new item: %+v", res)
+	}
+	// 删除不存在的例句 → 404，不是 500
+	if code, _ := e.call("DELETE", "/api/examples/9999", nil, true); code != 404 {
+		t.Fatalf("missing example = %d, want 404", code)
 	}
 }

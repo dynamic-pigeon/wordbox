@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, exportUrl, UNAUTHORIZED_EVENT } from '../api'
+import { api, downloadUrl, exportUrl } from '../api'
 import type { ItemType, Preferences, SchedConfig, Settings as SettingsT } from '../types'
-import { downloadUrl, fmtTime, setSpeakNoticePref, speakNoticeEnabled, toast } from '../utils'
+import { fmtTime, TYPE_OPTIONS } from '../format'
+import { setSpeakNoticePref, speakNoticeEnabled } from '../speech'
+import { toast } from '../toast'
 import { Empty, Keys, Spinner, TypeBadge } from '../components/Bits'
 import { Icon } from '../components/Icon'
 import { Segmented, Stepper, Toggle } from '../components/Controls'
@@ -17,7 +19,7 @@ const schedFields: { key: keyof SchedConfig; label: string; desc: string; step: 
   { key: 'relearn_steps', label: '不认识后再答对', desc: '几次才在今天不再出现，默认 2', step: 1 },
 ]
 
-export function Settings() {
+export function Settings({ onLogout }: { onLogout: () => void }) {
   const [st, setSt] = useState<SettingsT | null>(null)
   const [db, setDb] = useState('')
   const [dataDir, setDataDir] = useState('')
@@ -49,6 +51,7 @@ export function Settings() {
   })
   const [speakNotice, setSpeakNotice] = useState(speakNoticeEnabled)
 
+  // 这一页要三份数据一起才好排版，所以一次拉齐
   useEffect(() => {
     Promise.all([api.get<SettingsT>('/api/settings'), api.me(), api.get<Preferences>('/api/prefs')])
       .then(([s, m, p]) => {
@@ -66,12 +69,13 @@ export function Settings() {
   if (!st) return <Spinner />
 
   const save = async (next: SettingsT) => {
-    setSt(next)
+    const prev = st
+    setSt(next) // 先按新值显示
     setSaving(true)
     try {
-      const saved = await api.put<SettingsT>('/api/settings', next)
-      setSt(saved)
+      setSt(await api.put<SettingsT>('/api/settings', next))
     } catch (e) {
+      setSt(prev) // 服务端没接受，退回原值
       toast.show(`保存失败：${(e as Error).message}`)
     } finally {
       setSaving(false)
@@ -219,15 +223,7 @@ export function Settings() {
           </div>
           <div className="field">
             <label>类型</label>
-            <Segmented<ItemType>
-              value={manual.type}
-              onChange={(v) => setManual({ ...manual, type: v })}
-              options={[
-                { value: 'word', label: '单词' },
-                { value: 'phrase', label: '搭配' },
-                { value: 'pattern', label: '句式' },
-              ]}
-            />
+            <Segmented<ItemType> value={manual.type} onChange={(v) => setManual({ ...manual, type: v })} options={TYPE_OPTIONS} />
           </div>
         </div>
         <div className="form-row">
@@ -286,7 +282,7 @@ export function Settings() {
                 type="button"
                 style={{ marginLeft: 10 }}
                 onClick={() => {
-                  api.logout().finally(() => window.dispatchEvent(new Event(UNAUTHORIZED_EVENT)))
+                  api.logout().finally(onLogout)
                 }}
               >
                 退出登录

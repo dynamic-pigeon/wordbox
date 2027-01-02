@@ -4,11 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
-
-	"wordbox/internal/sched"
 )
 
 // PrefNote 一条在交互中形成的偏好备注（用户的原话或概括）。
@@ -306,45 +303,4 @@ func (s *Store) PatchPreferences(patch PrefPatch) (Preferences, []string, error)
 	}
 	saved, err := s.SavePreferences(p)
 	return saved, changed, err
-}
-
-// MasteredPlaceholder 是自动创建的"已掌握"词条的占位释义，合并时会被真实释义覆盖。
-const MasteredPlaceholder = "（已掌握：用户表示早已熟悉）"
-
-// MarkMastered 把一个表达标记为已掌握；不存在则创建一个已掌握的词条，
-// 这样以后 AI 再提交它也只会合并、不会变成新词（相当于"不要再记"）。
-func (s *Store) MarkMastered(lang, expr string) (string, int64, error) {
-	expr = strings.TrimSpace(expr)
-	if expr == "" {
-		return "", 0, fmt.Errorf("%w: 表达为空", ErrInvalid)
-	}
-	if lang == "" {
-		lang = "en"
-	}
-	it, err := s.GetItemByExpression(lang, expr)
-	if errors.Is(err, ErrNotFound) {
-		now := s.now().Format(time.RFC3339)
-		norm := Normalize(expr)
-		if norm == "" {
-			return "", 0, fmt.Errorf("%w: 表达为空", ErrInvalid)
-		}
-		r, err := s.db.Exec(`INSERT INTO items(language, type, expression, normalized, meaning, status, ease, interval, repetitions, lapses, due, last_reviewed, review_count, sentence_id, created_at, updated_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)`,
-			lang, "word", expr, norm, MasteredPlaceholder, string(sched.StatusMastered), 2.5, 0, 0, 0, "", "", 0, now, now)
-		if err != nil {
-			return "", 0, err
-		}
-		id, _ := r.LastInsertId()
-		return "added", id, nil
-	}
-	if err != nil {
-		return "", 0, err
-	}
-	if it.Status == sched.StatusMastered {
-		return "already", it.ID, nil
-	}
-	if _, err := s.SetStatus(it.ID, sched.StatusMastered); err != nil {
-		return "", 0, err
-	}
-	return "updated", it.ID, nil
 }

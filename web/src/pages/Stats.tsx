@@ -1,23 +1,13 @@
-import { useEffect, useState } from 'react'
-import { api } from '../api'
 import type { Stats as StatsT } from '../types'
-import { TYPE_LABEL } from '../utils'
+import { TYPE_LABEL } from '../format'
 import { Empty, ItemRow, Spinner, Tile } from '../components/Bits'
 import { ForecastChart, StackedBars } from '../components/Charts'
 import { Heatmap } from '../components/Heatmap'
+import { useFetch, type Navigate } from '../hooks'
 
-export function Stats({ navigate }: { navigate: (p: string) => void }) {
-  const [s, setS] = useState<StatsT | null>(null)
-  const [err, setErr] = useState('')
-
-  useEffect(() => {
-    api
-      .get<StatsT>('/api/stats')
-      .then(setS)
-      .catch((e: Error) => setErr(e.message))
-  }, [])
-
-  if (err) return <Empty title="无法加载" desc={err} />
+export function Stats({ navigate }: { navigate: Navigate }) {
+  const { data: s, error } = useFetch<StatsT>('/api/stats')
+  if (error) return <Empty title="无法加载" desc={error} />
   if (!s) return <Spinner />
   const d = s.dashboard
   const g30 = s.grades_30 ?? {}
@@ -105,11 +95,11 @@ export function Stats({ navigate }: { navigate: (p: string) => void }) {
             <h2>难度分布</h2>
             <span className="muted small">按 EF</span>
           </div>
-          <EaseHistogram data={s.ease_histogram ?? []} />
+          <Histogram labels={['< 1.6', '1.6–2.0', '2.0–2.4', '2.4–2.8', '≥ 2.8']} data={s.ease_histogram ?? []} />
           <div className="card-head" style={{ marginTop: 20 }}>
             <h2>间隔分布</h2>
           </div>
-          <IntervalHistogram data={s.interval_histogram ?? []} />
+          <Histogram labels={['1–7 天', '8–30 天', '31–90 天', '91–365 天', '> 1 年']} data={s.interval_histogram ?? []} />
         </div>
       </section>
 
@@ -124,7 +114,7 @@ export function Stats({ navigate }: { navigate: (p: string) => void }) {
         <div className="card-head">
           <h2>最近 12 周</h2>
         </div>
-        <Heatmap data={d.daily} />
+        <Heatmap data={d.daily} today={d.today} />
       </section>
 
       {s.top_lapses && s.top_lapses.length > 0 && (
@@ -145,26 +135,8 @@ export function Stats({ navigate }: { navigate: (p: string) => void }) {
   )
 }
 
-function EaseHistogram({ data }: { data: number[] }) {
-  const labels = ['< 1.6', '1.6–2.0', '2.0–2.4', '2.4–2.8', '≥ 2.8']
-  const max = Math.max(1, ...data)
-  return (
-    <div className="hist">
-      {labels.map((l, i) => (
-        <div key={l} className="hist-row">
-          <span className="hist-label">{l}</span>
-          <div className="hist-bar">
-            <div style={{ width: `${((data[i] ?? 0) / max) * 100}%` }} />
-          </div>
-          <span className="hist-n">{data[i] ?? 0}</span>
-        </div>
-      ))}
-    </div>
-  )
-}
-
-function IntervalHistogram({ data }: { data: number[] }) {
-  const labels = ['1–7 天', '8–30 天', '31–90 天', '91–365 天', '> 1 年']
+/** 横向条形直方图：每个桶一行，长度按最大值归一 */
+function Histogram({ labels, data }: { labels: string[]; data: number[] }) {
   const max = Math.max(1, ...data)
   return (
     <div className="hist">

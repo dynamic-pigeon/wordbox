@@ -69,8 +69,16 @@ export interface SessionItem extends Item {
   kind: 'review' | 'new'
   first: boolean
   preview: Preview
-  /** 进入今天时的长期间隔（当天答错会把 interval 清零，这里保留原值，用来算记忆持久度） */
-  origin_interval: number
+}
+
+/** POST /api/review 的响应。gap：当天还要再来的词插回队列时中间隔几张别的词，服务端按长期算法算好 */
+export interface ReviewResponse {
+  item: Item
+  log_id: number
+  again: boolean
+  gap: number
+  preview: Preview
+  example?: ShownExample | null
 }
 
 export interface LastLog {
@@ -88,8 +96,6 @@ export interface Session {
   done: number
   grades: Record<Grade, number>
   last_log?: LastLog
-  /** 补齐默认值后的算法参数，前端按 relearn_steps / fuzzy_factor 算当天再练间隔 */
-  sched: SchedConfig
 }
 
 export interface DayCount {

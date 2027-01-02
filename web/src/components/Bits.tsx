@@ -1,6 +1,9 @@
 import type { ReactNode } from 'react'
 import type { Item, ItemType } from '../types'
-import { TYPE_LABEL, dueLabel, dueTone, speak, splitHighlight } from '../utils'
+import { TYPE_LABEL, dueLabel, dueTone } from '../format'
+import { speak } from '../speech'
+import { splitHighlight } from '../highlight'
+import { useToday } from '../hooks'
 import { Icon } from './Icon'
 
 export function Tile({ label, value, unit, sub, accent }: { label: string; value: number | string; unit?: string; sub?: string; accent?: boolean }) {
@@ -36,13 +39,14 @@ export function TypeBadge({ type }: { type: ItemType }) {
 
 /** 列表中的一行 */
 export function ItemRow({ item, onClick }: { item: Item; onClick?: () => void }) {
-  const tone = dueTone(item.due, item.status)
+  const today = useToday()
+  const tone = dueTone(item.due, item.status, today)
   return (
     <button className="row" onClick={onClick} type="button">
       <div className="row-main">
         <span className="row-expr">{item.expression}</span>
         <TypeBadge type={item.type} />
-        {tone && <span className={`badge ${tone}`}>{dueLabel(item.due, item.status)}</span>}
+        {tone && <span className={`badge ${tone}`}>{dueLabel(item.due, item.status, today)}</span>}
       </div>
       {item.meaning && <div className="row-meaning">{item.meaning}</div>}
       <div className="row-meta">
@@ -71,6 +75,26 @@ export function SpeakButton({ text, className, size = 18 }: { text: string; clas
     <button className={`icon-btn plain${className ? ` ${className}` : ''}`} onClick={() => speak(text)} aria-label="朗读" type="button">
       <Icon name="speaker" size={size} />
     </button>
+  )
+}
+
+/** 表达 + 音标 + 朗读：学习卡片和词条详情共用。句式里的 ... 读成 blah */
+export function ExpressionHead({ expression, type, ipa }: { expression: string; type: ItemType; ipa?: string }) {
+  return (
+    <>
+      <h1 className={`study-expression ${type}`}>{expression}</h1>
+      {type === 'word' && ipa && (
+        <div className="study-ipa">
+          <span>{ipa}</span>
+          <SpeakButton text={expression} />
+        </div>
+      )}
+      {type !== 'word' && (
+        <div className="study-ipa">
+          <SpeakButton text={expression.replace(/\.\.\./g, 'blah')} />
+        </div>
+      )}
+    </>
   )
 }
 

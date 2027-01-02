@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useState } from 'react'
 import { api } from '../api'
 import type { Item, ItemInput, ItemType, ReviewLog } from '../types'
-import { GRADE_LABEL, STATUS_LABEL, TYPE_LABEL, dueLabel, fmtTime, strength } from '../utils'
-import { Empty, Highlight, SpeakButton } from '../components/Bits'
+import { GRADE_LABEL, STATUS_LABEL, TYPE_LABEL, TYPE_OPTIONS, dueLabel, fmtTime } from '../format'
+import { strength } from '../memory'
+import { toast } from '../toast'
+import { Empty, ExpressionHead, Highlight, SpeakButton } from '../components/Bits'
 import { RetentionCurve } from '../components/Charts'
 import { Segmented } from '../components/Controls'
 import { Icon } from '../components/Icon'
 import { Sheet } from '../components/Sheet'
+import { useFetch, useToday, type Navigate } from '../hooks'
 
 const emptyForm = (it: Item): ItemInput => ({
   language: it.language,
@@ -18,45 +21,56 @@ const emptyForm = (it: Item): ItemInput => ({
   tags: it.tags ?? '',
 })
 
-export function ItemSheet({ id, onClose, navigate }: { id: number; onClose: () => void; navigate: (p: string) => void }) {
-  const [data, setData] = useState<{ item: Item; logs: ReviewLog[] } | null>(null)
-  const [err, setErr] = useState('')
+/** 例句区里的一行：examples 里的一条，或者一条都没有时退回主例句 */
+interface ExampleView {
+  key: string
+  /** examples 行的 id；主例句没有，也就不能单独删 */
+  id?: number
+  text: string
+  translation?: string
+  source?: string
+  match?: string
+}
+
+function exampleViews(it: Item): ExampleView[] {
+  if (it.examples?.length) {
+    return it.examples.map((e) => ({ key: `e${e.id}`, id: e.id, text: e.text, translation: e.translation, source: e.source, match: e.match }))
+  }
+  if (it.sentence) {
+    return [{ key: 'main', text: it.sentence.text, translation: it.sentence.translation, source: it.sentence.source, match: it.sentence_match }]
+  }
+  return []
+}
+
+export function ItemSheet({ id, onClose, navigate }: { id: number; onClose: () => void; navigate: Navigate }) {
+  const { data, error: loadErr, reload } = useFetch<{ item: Item; logs: ReviewLog[] }>(`/api/items/${id}`)
+  const today = useToday()
+  const [err, setErr] = useState('') // 保存 / 删除等操作失败的信息
   const [editing, setEditing] = useState(false)
   const [form, setForm] = useState<ItemInput | null>(null)
   const [saving, setSaving] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const shownErr = err || loadErr
 
-  const load = useCallback(async () => {
-    setErr('')
-    try {
-      const r = await api.get<{ item: Item; logs: ReviewLog[] }>(`/api/items/${id}`)
-      setData(r)
-      setEditing(false)
-      setConfirmDelete(false)
-    } catch (e) {
-      setErr((e as Error).message)
-    }
-  }, [id])
-
-  useEffect(() => {
-    setData(null)
-    void load()
-  }, [load])
-
+  /** 执行一个写操作，成功后重新加载并退出编辑 / 确认状态 */
   const act = useCallback(
     async (fn: () => Promise<unknown>, ok?: string) => {
       setSaving(true)
+      setErr('')
       try {
         await fn()
-        if (ok) window.dispatchEvent(new CustomEvent('wordbox:toast', { detail: ok }))
-        await load()
+        if (ok) toast.show(ok)
+        if (await reload()) {
+          setEditing(false)
+          setConfirmDelete(false)
+        }
       } catch (e) {
         setErr((e as Error).message)
       } finally {
         setSaving(false)
       }
     },
-    [load],
+    [reload],
   )
 
   const save = async () => {
@@ -71,10 +85,10 @@ export function ItemSheet({ id, onClose, navigate }: { id: number; onClose: () =
     }, '已删除')
   }
 
-  if (err && !data) {
+  if (shownErr && !data) {
     return (
       <Sheet onClose={onClose} title="词条">
-        <Empty title="无法加载" desc={err} />
+        <Empty title="无法加载" desc={shownErr} />
       </Sheet>
     )
   }
@@ -87,7 +101,7 @@ export function ItemSheet({ id, onClose, navigate }: { id: number; onClose: () =
   }
   const it = data.item
   const logs = data.logs ?? []
-  const examples = [...(it.examples ?? [])]
+  const examples = exampleViews(it)
   const s = strength(it.interval)
 
   return (
@@ -101,15 +115,7 @@ export function ItemSheet({ id, onClose, navigate }: { id: number; onClose: () =
           <div className="form-row">
             <div className="field">
               <label>类型</label>
-              <Segmented<ItemType>
-                value={form.type}
-                onChange={(v) => setForm({ ...form, type: v })}
-                options={[
-                  { value: 'word', label: '单词' },
-                  { value: 'phrase', label: '搭配' },
-                  { value: 'pattern', label: '句式' },
-                ]}
-              />
+              <Segmented<ItemType> value={form.type} onChange={(v) => setForm({ ...form, type: v })} options={TYPE_OPTIONS} />
             </div>
             <div className="field">
               <label>音标</label>
@@ -143,23 +149,12 @@ export function ItemSheet({ id, onClose, navigate }: { id: number; onClose: () =
               取消
             </button>
           </div>
-          {err && <p className="error">{err}</p>}
+          {shownErr && <p className="error">{shownErr}</p>}
         </div>
       ) : (
         <>
           <div className="detail-head">
-            <h1 className={`study-expression ${it.type}`}>{it.expression}</h1>
-            {it.type === 'word' && it.ipa && (
-              <div className="study-ipa">
-                <span>{it.ipa}</span>
-                <SpeakButton text={it.expression} />
-              </div>
-            )}
-            {it.type !== 'word' && (
-              <div className="study-ipa">
-                <SpeakButton text={it.expression.replace(/\.\.\./g, 'blah')} />
-              </div>
-            )}
+            <ExpressionHead expression={it.expression} type={it.type} ipa={it.ipa} />
             <div className="detail-meaning">{it.meaning}</div>
             {it.note && <div className="detail-note">{it.note}</div>}
             {it.tags && (
@@ -187,7 +182,7 @@ export function ItemSheet({ id, onClose, navigate }: { id: number; onClose: () =
               <span>当前间隔</span>
             </div>
             <div className="stat">
-              <b>{dueLabel(it.due, it.status)}</b>
+              <b>{dueLabel(it.due, it.status, today)}</b>
               <span>下次复习</span>
             </div>
             <div className="stat">
@@ -218,31 +213,24 @@ export function ItemSheet({ id, onClose, navigate }: { id: number; onClose: () =
             <RetentionCurve interval={it.interval} />
           </div>
 
-          {(it.sentence || examples.length > 0) && (
+          {examples.length > 0 && (
             <div className="section">
-              <div className="section-title">例句 · {examples.length || 1}</div>
-              {(examples.length ? examples : it.sentence ? [{ text: it.sentence.text, translation: it.sentence.translation, source: it.sentence.source, match: it.sentence_match }] : []).map((e, i) => (
-                <div key={i} className="study-example">
+              <div className="section-title">例句 · {examples.length}</div>
+              {examples.map((v) => (
+                <div key={v.key} className="study-example">
                   <div className="hstack wrap">
                     <span style={{ flex: 1 }}>
-                      <Highlight text={e.text} expression={it.expression} match={'match' in e ? e.match : undefined} />
+                      <Highlight text={v.text} expression={it.expression} match={v.match} />
                     </span>
-                    <SpeakButton text={e.text} size={16} />
-                    {'id' in e && (
-                      <button
-                        className="icon-btn plain"
-                        title="删除例句"
-                        aria-label="删除例句"
-                        disabled={saving}
-                        onClick={() => void act(() => api.del(`/api/examples/${e.id}`), '已删除例句')}
-                        type="button"
-                      >
+                    <SpeakButton text={v.text} size={16} />
+                    {v.id !== undefined && (
+                      <button className="icon-btn plain" title="删除例句" aria-label="删除例句" disabled={saving} onClick={() => void act(() => api.del(`/api/examples/${v.id}`), '已删除例句')} type="button">
                         <Icon name="xmark" size={14} />
                       </button>
                     )}
                   </div>
-                  {e.translation && <div className="tr">{e.translation}</div>}
-                  {e.source && <div className="tr muted">{e.source}</div>}
+                  {v.translation && <div className="tr">{v.translation}</div>}
+                  {v.source && <div className="tr muted">{v.source}</div>}
                 </div>
               ))}
             </div>
@@ -251,10 +239,14 @@ export function ItemSheet({ id, onClose, navigate }: { id: number; onClose: () =
           <div className="section">
             <div className="section-title">操作</div>
             <div className="actions">
-              <button className="btn" onClick={() => {
+              <button
+                className="btn"
+                onClick={() => {
                   setForm(emptyForm(it))
                   setEditing(true)
-                }} type="button">
+                }}
+                type="button"
+              >
                 <Icon name="pencil" size={16} /> 编辑
               </button>
               {it.status === 'mastered' ? (
@@ -286,7 +278,7 @@ export function ItemSheet({ id, onClose, navigate }: { id: number; onClose: () =
                 </button>
               )}
             </div>
-            {err && <p className="error">{err}</p>}
+            {shownErr && <p className="error">{shownErr}</p>}
           </div>
 
           <div className="section">

@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useReducer, useState } from 'react'
 import { api } from '../api'
-import type { Grade, Item, SchedConfig, Session, SessionItem, ShownExample } from '../types'
-import { speak, strength } from '../utils'
-import { Empty, Highlight, Keys, SpeakButton, TypeBadge } from '../components/Bits'
+import type { Grade, Item, ReviewResponse, Session, SessionItem } from '../types'
+import { speak } from '../speech'
+import { Empty, ExpressionHead, Highlight, Keys, TypeBadge } from '../components/Bits'
 import { Icon } from '../components/Icon'
 import { ProgressRing } from '../components/ProgressRing'
-import { useLocalStorage } from '../hooks'
+import { useLocalStorage, type Navigate } from '../hooks'
 
 interface UndoEntry {
   logId: number
@@ -26,21 +26,6 @@ const GRADE_TEXT: Record<'new' | 'review', Record<Grade, string>> = {
   new: { know: '认识', fuzzy: '不确定', unknown: '不认识' },
   review: { know: '认识', fuzzy: '模糊', unknown: '忘记' },
 }
-/** 当天再练的间隔（单位：中间隔几张别的词）。把长期算法（SM-2 改良）的规则原样套到当天队列上：
- *  - 不认识 → 回到最短间隔（长期算法里 interval 清零、今天再练）
- *  - 认识但还剩次数 → 第一次 FIRST_GAP（相当于 FirstInterval），之后每次 ×EF（相当于 interval × ease）
- *  - 模糊 → 认识的间隔 × fuzzy_factor（和长期算法一致）
- *  - 整体 × (1 + 记忆持久度)：长期记忆越牢的词重学越快，当天盯得越松 */
-const MIN_GAP = 2
-const FIRST_GAP = 6
-
-function requeueGap(grade: Grade, cur: SessionItem, after: Item, cfg: SchedConfig): number {
-  const scale = 1 + strength(cur.origin_interval)
-  const correct = Math.max(0, cfg.relearn_steps - after.remain_today) // 今天已答对几次
-  const know = FIRST_GAP * scale * Math.pow(after.ease, Math.max(0, correct - 1))
-  const gap = grade === 'unknown' ? MIN_GAP * scale : grade === 'fuzzy' ? know * cfg.fuzzy_factor : know
-  return Math.max(1, Math.round(gap))
-}
 
 /** 硬规则（默默背单词式）：同一个词不连续出现两次。下一张恰好是刚答的词时，和后面第一张不同的词换位；只剩它自己就没办法。 */
 function avoidImmediateRepeat(q: SessionItem[], next: number, justSeen: number): SessionItem[] {
@@ -53,9 +38,6 @@ function avoidImmediateRepeat(q: SessionItem[], next: number, justSeen: number):
   nq[swapWith] = cur
   return nq
 }
-
-/** /api/session 返回前、以及旧版服务端没带 sched 时的兜底 */
-const DEFAULT_SCHED: SchedConfig = { default_ease: 2.5, min_ease: 1.3, max_ease: 3, first_interval: 1, second_factor: 2, fuzzy_factor: 0.5, max_interval: 365, relearn_steps: 2 }
 
 const SESSION_KEY = 'wordbox.session'
 
@@ -91,41 +73,122 @@ function restoreOrder(items: SessionItem[], saved: SavedSession | null, today: s
   return [...head, ...items.filter((it) => !seen.has(it.id))]
 }
 
-export function Study({ navigate }: { navigate: (p: string) => void }) {
-  const [queue, setQueue] = useState<SessionItem[]>([])
-  const [idx, setIdx] = useState(0)
-  const [phase, setPhase] = useState<'ask' | 'answer'>('ask')
+/**
+ * 当天的学习状态。队列、位置、阶段、计数、撤销栈总是一起变（答一次就是一次状态转移），
+ * 所以放进一个 reducer 里，而不是散成十来个 useState 再靠 ref 同步。
+ */
+interface StudyState {
+  queue: SessionItem[]
+  idx: number
+  phase: 'ask' | 'answer'
+  counts: Record<Grade, number>
+  done: number
+  undo: UndoEntry[]
+  today: string
+}
+
+type StudyAction =
+  | { type: 'load'; session: Session; saved: SavedSession | null }
+  | { type: 'reveal' }
+  | { type: 'answer'; grade: Grade; itemId: number; first: boolean; res: ReviewResponse }
+  | { type: 'master'; itemId: number; first: boolean; logId: number; item: SessionItem }
+  | { type: 'undo'; entry: UndoEntry }
+
+function reducer(s: StudyState, a: StudyAction): StudyState {
+  switch (a.type) {
+    case 'load': {
+      const sess = a.session
+      return {
+        queue: restoreOrder(sess.items, a.saved, sess.today),
+        idx: 0,
+        phase: 'ask',
+        counts: { know: sess.grades?.know ?? 0, fuzzy: sess.grades?.fuzzy ?? 0, unknown: sess.grades?.unknown ?? 0 },
+        done: sess.done ?? 0,
+        // 重新打开：最近一次评价可以撤销，但计数不动
+        undo: sess.last_log
+          ? [{ logId: sess.last_log.id, grade: sess.last_log.grade, itemId: sess.last_log.item_id, counted: false, again: false, first: false, persisted: true }]
+          : [],
+        today: sess.today,
+      }
+    }
+    case 'reveal':
+      return s.phase === 'ask' ? { ...s, phase: 'answer' } : s
+    case 'answer': {
+      const { res, grade, itemId, first } = a
+      let queue = s.queue
+      if (res.again) {
+        // 再练时用服务端新抽的那句例句；插回队列的位置（中间隔几张）由服务端按长期算法算好
+        const retry: SessionItem = { ...s.queue[s.idx], ...res.item, preview: res.preview, kind: 'review', first: false }
+        if (res.example) {
+          retry.sentence = res.example
+          retry.sentence_match = res.example.match
+        }
+        queue = s.queue.slice()
+        queue.splice(Math.min(s.idx + 1 + res.gap, queue.length), 0, retry)
+      }
+      queue = avoidImmediateRepeat(queue, s.idx + 1, itemId)
+      return {
+        ...s,
+        queue,
+        idx: s.idx + 1,
+        phase: 'ask',
+        done: res.again ? s.done : s.done + 1,
+        counts: first ? { ...s.counts, [grade]: s.counts[grade] + 1 } : s.counts,
+        undo: [...s.undo, { logId: res.log_id, grade, itemId, counted: !res.again, again: res.again, first }],
+      }
+    }
+    case 'master':
+      return {
+        ...s,
+        // 只拿掉当前这张和后面还没轮到的同一张卡（再练时同一个词在队列里可能有两份），已经答过的留在原位。
+        // 这样当前位置不用动，下一张自然顶上来
+        queue: s.queue.filter((it, i) => i < s.idx || it.id !== a.itemId),
+        phase: 'ask',
+        done: s.done + 1,
+        // 「太熟了」也算一次认识；服务端的 MasterFromStudy 会记一条 know 日志，重新打开后计数一致
+        counts: a.first ? { ...s.counts, know: s.counts.know + 1 } : s.counts,
+        undo: a.logId ? [...s.undo, { logId: a.logId, grade: 'know', itemId: a.itemId, counted: true, again: false, first: a.first, mastered: { item: a.item } }] : s.undo,
+      }
+    case 'undo': {
+      const last = a.entry
+      const queue = s.queue.slice()
+      if (last.again) {
+        const p = queue.findIndex((it, i) => i >= s.idx && it.id === last.itemId)
+        if (p >= 0) queue.splice(p, 1)
+      }
+      if (last.mastered) queue.splice(s.idx, 0, last.mastered.item)
+      return {
+        ...s,
+        queue,
+        // 撤销"太熟了"：那张卡放回当前位置，位置不动；撤销评价：退回刚答的那张
+        idx: last.mastered ? s.idx : s.idx - 1,
+        phase: 'answer',
+        done: last.counted ? Math.max(0, s.done - 1) : s.done,
+        undo: s.undo.slice(0, -1),
+        counts: !last.persisted && last.first ? { ...s.counts, [last.grade]: Math.max(0, s.counts[last.grade] - 1) } : s.counts,
+      }
+    }
+  }
+}
+
+const initialState: StudyState = { queue: [], idx: 0, phase: 'ask', counts: { know: 0, fuzzy: 0, unknown: 0 }, done: 0, undo: [], today: '' }
+
+export function Study({ navigate }: { navigate: Navigate }) {
+  const [state, dispatch] = useReducer(reducer, initialState)
+  const { queue, idx, phase, counts, done, undo, today } = state
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
-  const [counts, setCounts] = useState<Record<Grade, number>>({ know: 0, fuzzy: 0, unknown: 0 })
-  const [done, setDone] = useState(0)
-  const [undo, setUndo] = useState<UndoEntry[]>([])
+  // 有请求在途：挡住重复提交。这是异步的事，reducer 管不了，所以单独一个 state
   const [busy, setBusy] = useState(false)
   const [autoSpeak, setAutoSpeak] = useLocalStorage<boolean>('wordbox.autospeak', true)
-  const [today, setToday] = useState('')
-  const [sched, setSched] = useState<SchedConfig>(DEFAULT_SCHED)
-  const idxRef = useRef(0)
-  idxRef.current = idx
 
   /** resume：按上次离开时的顺序接着学；撤销到开头时传 false，让被撤销的词按服务端顺序回到队首。 */
   const load = useCallback(async (resume = true) => {
     setLoading(true)
     setErr('')
     try {
-      const s = await api.get<Session>('/api/session')
-      const items = restoreOrder(s.items, resume ? loadSavedSession() : null, s.today)
-      setToday(s.today)
-      setSched({ ...DEFAULT_SCHED, ...s.sched })
-      setQueue(items)
-      setIdx(0)
-      setPhase('ask')
-      setCounts({ know: s.grades?.know ?? 0, fuzzy: s.grades?.fuzzy ?? 0, unknown: s.grades?.unknown ?? 0 })
-      setDone(s.done ?? 0)
-      setUndo(
-        s.last_log
-          ? [{ logId: s.last_log.id, grade: s.last_log.grade, itemId: s.last_log.item_id, counted: false, again: false, first: false, persisted: true }]
-          : [],
-      )
+      const session = await api.get<Session>('/api/session')
+      dispatch({ type: 'load', session, saved: resume ? loadSavedSession() : null })
     } catch (e) {
       setErr((e as Error).message)
     } finally {
@@ -152,46 +215,26 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
   const finished = !loading && !err && idx >= queue.length
   const remaining = queue.length - idx
 
+  // 换了一张卡片就读一遍。依赖故意只写卡片 id 和位置（撤销后同一张卡会再读一次），朗读开关变了不重读
+  const cardId = current?.id
   useEffect(() => {
     if (current && autoSpeak && current.type !== 'pattern') speak(current.expression)
-  }, [current?.id, idx]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [cardId, idx])
 
   const answer = useCallback(
     async (g: Grade) => {
       if (!current || phase !== 'answer' || busy) return
       setBusy(true)
       try {
-        const res = await api.post<{ item: Item; log_id: number; again: boolean; preview: SessionItem['preview']; example?: ShownExample | null }>('/api/review', {
-          item_id: current.id,
-          grade: g,
-        })
-        const again = res.again
-        const pos = idxRef.current + 1 + requeueGap(g, current, res.item, sched)
-        setQueue((q) => {
-          const nq = q.slice()
-          if (again) {
-            // 再练时用服务端新抽的那句例句
-            const retry: SessionItem = { ...current, ...res.item, preview: res.preview, kind: 'review', first: false }
-            if (res.example) {
-              retry.sentence = res.example
-              retry.sentence_match = res.example.match
-            }
-            nq.splice(Math.min(pos, nq.length), 0, retry)
-          }
-          return avoidImmediateRepeat(nq, idxRef.current + 1, current.id)
-        })
-        if (!again) setDone((d) => d + 1)
-        setUndo((u) => [...u, { logId: res.log_id, grade: g, itemId: current.id, counted: !again, again, first: current.first }])
-        if (current.first) setCounts((c) => ({ ...c, [g]: c[g] + 1 }))
-        setPhase('ask')
-        setIdx((i) => i + 1)
+        const res = await api.post<ReviewResponse>('/api/review', { item_id: current.id, grade: g })
+        dispatch({ type: 'answer', grade: g, itemId: current.id, first: current.first, res })
       } catch (e) {
         setErr((e as Error).message)
       } finally {
         setBusy(false)
       }
     },
-    [current, phase, busy, sched],
+    [current, phase, busy],
   )
 
   const masterCurrent = useCallback(async () => {
@@ -199,12 +242,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
     setBusy(true)
     try {
       const res = await api.post<{ item: Item; log_id: number }>(`/api/items/${current.id}/status`, { status: 'mastered', from_study: true })
-      setQueue((q) => q.filter((it) => it.id !== current.id))
-      setDone((d) => d + 1)
-      // 「太熟了」也算一次认识；服务端的 MasterFromStudy 会记一条 know 日志，重新打开后计数一致
-      if (current.first) setCounts((c) => ({ ...c, know: c.know + 1 }))
-      if (res.log_id) setUndo((u) => [...u, { logId: res.log_id, grade: 'know', itemId: current.id, counted: true, again: false, first: current.first, mastered: { item: current } }])
-      setPhase('ask')
+      dispatch({ type: 'master', itemId: current.id, first: current.first, logId: res.log_id, item: current })
     } catch (e) {
       setErr((e as Error).message)
     } finally {
@@ -215,7 +253,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
   const undoLast = useCallback(async () => {
     const last = undo[undo.length - 1]
     if (!last || busy) return
-    const atStart = idxRef.current === 0
+    const atStart = idx === 0
     if (atStart && !last.persisted) return
     setBusy(true)
     try {
@@ -224,26 +262,13 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
         await load(false)
         return
       }
-      setQueue((q) => {
-        let nq = q.slice()
-        if (last.again) {
-          const p = nq.findIndex((it, i) => i >= idxRef.current && it.id === last.itemId)
-          if (p >= 0) nq.splice(p, 1)
-        }
-        if (last.mastered) nq.splice(idxRef.current, 0, last.mastered.item)
-        return nq
-      })
-      if (last.counted) setDone((d) => Math.max(0, d - 1))
-      setUndo((u) => u.slice(0, -1))
-      if (!last.persisted && last.first) setCounts((c) => ({ ...c, [last.grade]: Math.max(0, c[last.grade] - 1) }))
-      setIdx((i) => i - 1)
-      setPhase('answer')
+      dispatch({ type: 'undo', entry: last })
     } catch (e) {
       setErr((e as Error).message)
     } finally {
       setBusy(false)
     }
-  }, [undo, busy, load])
+  }, [undo, idx, busy, load])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -261,7 +286,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
       if (finished || loading || !current) return
       if (e.key === ' ' || e.key === 'Enter') {
         e.preventDefault()
-        if (phase === 'ask') setPhase('answer')
+        dispatch({ type: 'reveal' })
         return
       }
       if (phase !== 'answer' || busy) return
@@ -345,23 +370,12 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
             <span className={`badge ${isNew ? 'today' : ''}`}>{isNew ? '新词' : again ? '复习 · 再练' : '复习'}</span>
             <TypeBadge type={current.type} />
           </div>
-          <h1 className={`study-expression ${current.type}`}>{current.expression}</h1>
-          {current.type === 'word' && current.ipa && (
-            <div className="study-ipa">
-              <span>{current.ipa}</span>
-              <SpeakButton text={current.expression} />
-            </div>
-          )}
-          {current.type !== 'word' && (
-            <div className="study-ipa">
-              <SpeakButton text={current.expression.replace(/\.\.\./g, 'blah')} />
-            </div>
-          )}
+          <ExpressionHead expression={current.expression} type={current.type} ipa={current.ipa} />
 
           {phase === 'ask' ? (
             <>
               {!isNew && <p className="study-hint">先回忆意思</p>}
-              <button className="btn btn-primary btn-lg study-reveal" onClick={() => setPhase('answer')} type="button">
+              <button className="btn btn-primary btn-lg study-reveal" onClick={() => dispatch({ type: 'reveal' })} type="button">
                 查看释义 <Keys keys={['空格']} />
               </button>
             </>

@@ -41,6 +41,31 @@ const (
 // DateLayout 是 due 字段的日期格式。
 const DateLayout = "2006-01-02"
 
+// DayStartHour 学习日的起点（本地时间，小时）：凌晨 4 点之前算前一天的学习日。
+const DayStartHour = 4
+
+// DayOf 返回 t 所在学习日的日期键（YYYY-MM-DD）。学习日从当天 DayStartHour 点到次日该时刻。
+func DayOf(t time.Time) string {
+	return t.Add(-time.Duration(DayStartHour) * time.Hour).Format(DateLayout)
+}
+
+// DayStart 返回学习日 day 的起点时刻（当天 DayStartHour 点，loc 时区）；day 不是合法日期时返回零值。
+func DayStart(day string, loc *time.Location) time.Time {
+	t, err := time.ParseInLocation(DateLayout, day, loc)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.Add(time.Duration(DayStartHour) * time.Hour)
+}
+
+func addDays(day string, n int) string {
+	t, err := time.ParseInLocation(DateLayout, day, time.Local)
+	if err != nil {
+		return day
+	}
+	return t.AddDate(0, 0, n).Format(DateLayout)
+}
+
 // Config 算法参数。
 type Config struct {
 	DefaultEase   float64 `json:"default_ease"`   // 初始难度因子
@@ -173,12 +198,13 @@ func (c Config) intervalFor(ease float64, prevInterval, reps int, factor float64
 	return r
 }
 
-// Due 计算下次复习日期；Interval 为 0 表示当天再练。
+// Due 计算下次复习日期（以 now 所在的学习日为基准）；Interval 为 0 表示当天再练。
 func (c Config) Due(after State, now time.Time) string {
+	day := DayOf(now)
 	if after.Interval <= 0 {
-		return now.Format(DateLayout)
+		return day
 	}
-	return now.AddDate(0, 0, after.Interval).Format(DateLayout)
+	return addDays(day, after.Interval)
 }
 
 // Preview 三个按钮上的间隔预览。
@@ -213,17 +239,40 @@ func IntervalLabel(days int) string {
 	}
 }
 
+// 当天再练的间隔（单位：中间隔几张别的词）。
+const (
+	RequeueMinGap   = 2 // 「不认识」后：回到最短间隔
+	RequeueFirstGap = 6 // 还要再答对时的第一次间隔，之后每次 × EF
+)
+
 // Strength 「记忆持久度」0~1：随间隔指数增长，60 天约 63%，半年约 95%。
 func Strength(interval int) float64 {
 	return 1 - math.Exp(-float64(interval)/60)
 }
 
-// Retention 遗忘曲线：距上次复习 t 天后的记忆保持率（0~1）。
-// 以「到期日保持率 90%」反推每个词条自己的记忆稳定度。
-func Retention(interval, t int) float64 {
-	s := 1.0
-	if interval > 0 {
-		s = float64(interval) / 0.10536
+// RequeueGap 算出一张当天还要再来的卡片该插回队列的什么位置（单位：中间隔几张别的词）。
+// 把长期算法（Apply）的规则原样套到当天的队列上：
+//
+//   - 不认识 → 回到最短间隔（长期算法里 interval 清零、今天再练）；
+//   - 认识但还剩次数 → 第一次 RequeueFirstGap（相当于 FirstInterval），之后每次 × EF（相当于 interval × ease）；
+//   - 模糊 → 认识的间隔 × FuzzyFactor（和长期算法一致）；
+//   - 整体 × (1 + 记忆持久度)：长期记忆越牢的词重学越快，当天盯得越松。
+//
+// g 是这次的评价，originInterval 是进入当天时的长期间隔（答错会把 interval 清零，所以要单独给），
+// ease / remainToday 是评价之后的难度因子和今天还要答对几次。
+func RequeueGap(g Grade, originInterval int, ease float64, remainToday int, cfg Config) int {
+	c := cfg.Normalized()
+	scale := 1 + Strength(originInterval)
+	correct := max(0, c.RelearnSteps-remainToday) // 今天已答对几次
+	know := float64(RequeueFirstGap) * scale * math.Pow(ease, float64(max(0, correct-1)))
+	var gap float64
+	switch g {
+	case GradeUnknown:
+		gap = float64(RequeueMinGap) * scale
+	case GradeFuzzy:
+		gap = know * c.FuzzyFactor
+	default:
+		gap = know
 	}
-	return math.Exp(-float64(t) / s)
+	return max(1, int(math.Round(gap)))
 }

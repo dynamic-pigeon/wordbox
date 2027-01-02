@@ -17,7 +17,7 @@ export function Nav({ path, navigate }: { path: string; navigate: (p: string) =>
         </button>
         <div className="nav-tabs">
           {tabs.map((t) => {
-            const active = t.path === '/' ? path === '/' || path.startsWith('/items') : path.startsWith(t.path)
+            const active = t.path === '/' ? path === '/' : path.startsWith(t.path)
             return (
               <button key={t.path} className={`nav-tab${active ? ' active' : ''}`} onClick={() => navigate(t.path)}>
                 <Icon name={t.icon} size={22} />

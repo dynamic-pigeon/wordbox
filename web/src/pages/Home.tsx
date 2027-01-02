@@ -1,25 +1,15 @@
-import { useEffect, useState } from 'react'
-import { api } from '../api'
 import type { Dashboard, Item } from '../types'
-import { fmtDateCN } from '../utils'
+import { fmtDateCN } from '../format'
 import { Empty, ItemRow, Spinner, Tile } from '../components/Bits'
 import { ForecastChart } from '../components/Charts'
 import { Heatmap } from '../components/Heatmap'
 import { Icon } from '../components/Icon'
 import { ProgressRing } from '../components/ProgressRing'
+import { useFetch, type Navigate } from '../hooks'
 
-export function Home({ navigate }: { navigate: (p: string) => void }) {
-  const [data, setData] = useState<{ dashboard: Dashboard; latest: Item[] | null } | null>(null)
-  const [err, setErr] = useState('')
-
-  useEffect(() => {
-    api
-      .get<{ dashboard: Dashboard; latest: Item[] }>('/api/dashboard')
-      .then(setData)
-      .catch((e: Error) => setErr(e.message))
-  }, [])
-
-  if (err) return <Empty title="无法加载" desc={err} />
+export function Home({ navigate }: { navigate: Navigate }) {
+  const { data, error } = useFetch<{ dashboard: Dashboard; latest: Item[] | null }>('/api/dashboard')
+  if (error) return <Empty title="无法加载" desc={error} />
   if (!data) return <Spinner />
   const d = data.dashboard
   const total = d.done_today + d.queue
@@ -99,7 +89,7 @@ export function Home({ navigate }: { navigate: (p: string) => void }) {
             <h2>最近 12 周</h2>
             <span className="muted small">{d.daily.filter((x) => x.count > 0).length} 天有复习</span>
           </div>
-          <Heatmap data={d.daily} />
+          <Heatmap data={d.daily} today={d.today} />
         </div>
       </section>
 

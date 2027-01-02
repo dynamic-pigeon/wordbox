@@ -11,10 +11,11 @@ export function Segmented<T extends string>({
   onChange: (v: T) => void
   ariaLabel?: string
 }) {
+  // 一组单选按钮（筛选器、类型选择）：用 aria-pressed 表示选中，不用 tablist（那套语义要求配 tabpanel）
   return (
-    <div className="segmented" role="tablist" aria-label={ariaLabel}>
+    <div className="segmented" role="group" aria-label={ariaLabel}>
       {options.map((o) => (
-        <button key={o.value} role="tab" aria-selected={o.value === value} className={o.value === value ? 'active' : ''} onClick={() => onChange(o.value)} type="button">
+        <button key={o.value} type="button" aria-pressed={o.value === value} className={o.value === value ? 'active' : ''} onClick={() => onChange(o.value)}>
           {o.label}
         </button>
       ))}

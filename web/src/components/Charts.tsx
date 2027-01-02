@@ -1,6 +1,12 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import type { DayCount } from '../types'
-import { fmtDayShort } from '../utils'
+import { fmtDayShort } from '../format'
+import { retention } from '../memory'
+
+/** SVG 里的 id 是整个页面唯一的，按实例生成，多个图表同时出现也不冲突 */
+function useSvgId() {
+  return useId().replace(/[^a-zA-Z0-9]/g, '')
+}
 
 /** 未来 30 天复习量柱状图（Apple 风格：细柱、淡色、今日高亮） */
 export function ForecastChart({ data, highlightToday }: { data: DayCount[]; highlightToday?: string }) {
@@ -103,11 +109,11 @@ export function StackedBars({ data, height = 140 }: { data: { know: number; fuzz
 
 /** 单个词条的遗忘曲线 */
 export function RetentionCurve({ interval, width = 320, height = 120 }: { interval: number; width?: number; height?: number }) {
+  const fillId = useSvgId()
   const days = Math.max(30, Math.ceil(interval * 1.6))
   const pts: string[] = []
   for (let t = 0; t <= days; t += 1) {
-    const s = interval > 0 ? interval / 0.10536 : 1
-    const r = Math.exp(-t / s)
+    const r = retention(interval, t)
     const x = (t / days) * (width - 8) + 4
     const y = 8 + (1 - r) * (height - 28)
     pts.push(`${t === 0 ? 'M' : 'L'}${x.toFixed(1)} ${y.toFixed(1)}`)
@@ -117,12 +123,12 @@ export function RetentionCurve({ interval, width = 320, height = 120 }: { interv
   return (
     <svg className="chart" viewBox={`0 0 ${width} ${height}`} role="img" aria-label="遗忘曲线">
       <defs>
-        <linearGradient id="curveFill" x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id={fillId} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" style={{ stopColor: 'var(--blue)', stopOpacity: 0.35 }} />
           <stop offset="100%" style={{ stopColor: 'var(--blue)', stopOpacity: 0 }} />
         </linearGradient>
       </defs>
-      <path d={`${d} L${width - 4} ${height - 20} L4 ${height - 20} Z`} fill="url(#curveFill)" />
+      <path d={`${d} L${width - 4} ${height - 20} L4 ${height - 20} Z`} fill={`url(#${fillId})`} />
       <path d={d} fill="none" stroke="var(--blue)" strokeWidth={2} strokeLinejoin="round" />
       {interval > 0 && (
         <>

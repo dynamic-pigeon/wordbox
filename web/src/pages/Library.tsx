@@ -1,54 +1,45 @@
-import { useEffect, useRef, useState } from 'react'
-import { api } from '../api'
+import { useEffect, useState } from 'react'
 import type { Item, ItemStatus, ItemType } from '../types'
 import { Empty, ItemRow, Spinner } from '../components/Bits'
 import { Icon } from '../components/Icon'
 import { Segmented } from '../components/Controls'
 import { ItemSheet } from './ItemSheet'
+import { TYPE_OPTIONS } from '../format'
+import { useFetch, type Navigate } from '../hooks'
 
 type TypeFilter = 'all' | ItemType
 type StatusFilter = 'all' | ItemStatus | 'due'
 type SortKey = 'updated' | 'created' | 'due' | 'expression' | 'ease'
 
-export function Library({ selectedId, navigate }: { selectedId: string; navigate: (p: string) => void }) {
+const LIMIT = 100
+
+export function Library({ selectedId, navigate }: { selectedId: string; navigate: Navigate }) {
   const [q, setQ] = useState('')
   const [type, setType] = useState<TypeFilter>('all')
   const [status, setStatus] = useState<StatusFilter>('all')
   const [sort, setSort] = useState<SortKey>('updated')
-  const [items, setItems] = useState<Item[] | null>(null)
-  const [total, setTotal] = useState(0)
-  const [limit] = useState(100)
-  const debounce = useRef<number | undefined>(undefined)
 
+  // "待复习"由服务端按它的学习日筛（status=due），前端不自己判断哪些今天到期
+  const params = new URLSearchParams({ limit: String(LIMIT), sort })
+  if (q.trim()) params.set('q', q.trim())
+  if (type !== 'all') params.set('type', type)
+  if (status === 'due') {
+    params.set('status', 'due')
+    params.set('sort', 'due')
+  } else if (status !== 'all') params.set('status', status)
+  const url = `/api/items?${params}`
+
+  // 条件变了先停 180ms 再发请求，别每敲一个字符都查一次
+  const [debounced, setDebounced] = useState(url)
   useEffect(() => {
-    window.clearTimeout(debounce.current)
-    debounce.current = window.setTimeout(() => {
-      const params = new URLSearchParams({ limit: String(limit), sort })
-      if (q.trim()) params.set('q', q.trim())
-      if (type !== 'all') params.set('type', type)
-      if (status === 'due') params.set('status', 'learning')
-      else if (status !== 'all') params.set('status', status)
-      if (status === 'due') params.set('sort', 'due')
-      api
-        .get<{ items: Item[]; total: number }>(`/api/items?${params}`)
-        .then((r) => {
-          let list = r.items
-          if (status === 'due') {
-            const today = new Date().toISOString().slice(0, 10)
-            list = list.filter((it) => it.status === 'learning' && it.due !== undefined && it.due <= today)
-          }
-          setItems(list)
-          setTotal(status === 'due' ? list.length : r.total)
-        })
-        .catch(() => {
-          setItems([])
-          setTotal(0)
-        })
-    }, 180)
-    return () => window.clearTimeout(debounce.current)
-  }, [q, type, status, sort, limit])
+    const t = window.setTimeout(() => setDebounced(url), 180)
+    return () => window.clearTimeout(t)
+  }, [url])
+  const { data, error } = useFetch<{ items: Item[]; total: number }>(debounced, { keepPreviousData: true })
 
   const closeSheet = () => navigate('/library')
+  const items = data?.items ?? null
+  const total = data?.total ?? 0
 
   return (
     <>
@@ -62,17 +53,7 @@ export function Library({ selectedId, navigate }: { selectedId: string; navigate
           <Icon name="search" size={18} />
           <input className="input" placeholder="搜索单词、释义、标签" value={q} onChange={(e) => setQ(e.target.value)} aria-label="搜索" />
         </div>
-        <Segmented
-          value={type}
-          onChange={setType}
-          ariaLabel="类型"
-          options={[
-            { value: 'all', label: '全部' },
-            { value: 'word', label: '单词' },
-            { value: 'phrase', label: '搭配' },
-            { value: 'pattern', label: '句式' },
-          ]}
-        />
+        <Segmented value={type} onChange={setType} ariaLabel="类型" options={[{ value: 'all', label: '全部' }, ...TYPE_OPTIONS]} />
       </div>
       <div className="toolbar">
         <Segmented
@@ -100,7 +81,11 @@ export function Library({ selectedId, navigate }: { selectedId: string; navigate
         </label>
       </div>
 
-      {items === null ? (
+      {error ? (
+        <div className="card">
+          <Empty title="无法加载" desc={error} />
+        </div>
+      ) : items === null ? (
         <Spinner />
       ) : items.length === 0 ? (
         <div className="card">

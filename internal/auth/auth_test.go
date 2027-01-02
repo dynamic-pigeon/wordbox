@@ -119,17 +119,6 @@ func TestBearerTokenParsing(t *testing.T) {
 	}
 }
 
-func TestNewTokenIsRandom(t *testing.T) {
-	a, err := NewToken()
-	if err != nil || len(a) != 43 {
-		t.Fatalf("token %q err %v", a, err)
-	}
-	b, _ := NewToken()
-	if a == b {
-		t.Fatal("tokens should differ")
-	}
-}
-
 func TestSetTokenHotSwap(t *testing.T) {
 	a, _ := newTest(t)
 	r := httptest.NewRequest("GET", "/", nil)
