@@ -63,12 +63,15 @@ try {
 
     if ($Scope -ne 'none') {
         Step "安装 skill（$Scope）"
+        # 需要一个 API token（从 ./data/config.json 读）；没有就跳过：先启动一次服务生成，再执行 wordbox skill install
         & (Join-Path $PSScriptRoot $BIN) skill install --scope $Scope
-        Assert-LastExit 'skill install'
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "  ⚠ skill 未安装：需要 token。先 `$env:WORDBOX_PASSWORD='...'; ./$BIN 启动一次生成 data/config.json，再执行 ./$BIN skill install" -ForegroundColor Yellow
+        }
     }
 
     Write-Host ''
-    Write-Host "完成。启动：./$BIN" -ForegroundColor Green
+    Write-Host "完成。启动：`$env:WORDBOX_PASSWORD='你的密码'; ./$BIN    （AI 用的 token：./$BIN token）" -ForegroundColor Green
 } catch {
     Write-Host ''
     Write-Host "✗ $($_.Exception.Message)" -ForegroundColor Red

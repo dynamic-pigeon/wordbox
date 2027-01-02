@@ -30,23 +30,8 @@ type Store struct {
 	now  func() time.Time
 }
 
-// DefaultDBPath 返回默认数据库路径（可用环境变量 WORDBOX_DB 覆盖）。
-func DefaultDBPath() string {
-	if p := os.Getenv("WORDBOX_DB"); p != "" {
-		return p
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		home = "."
-	}
-	return filepath.Join(home, ".wordbox", "wordbox.db")
-}
-
-// Open 打开（必要时创建）数据库并执行迁移。
+// Open 打开（必要时创建）数据库并建表。
 func Open(path string) (*Store, error) {
-	if path == "" {
-		path = DefaultDBPath()
-	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
@@ -60,7 +45,7 @@ func Open(path string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	s := &Store{db: db, Path: path, now: time.Now}
-	if err := s.migrate(); err != nil {
+	if err := s.initSchema(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -154,33 +139,16 @@ var schema = []string{
 	`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
 }
 
-func (s *Store) migrate() error {
+func (s *Store) initSchema() error {
 	for _, q := range schema {
 		if _, err := s.db.Exec(q); err != nil {
-			return fmt.Errorf("migrate: %w", err)
+			return fmt.Errorf("init schema: %w", err)
 		}
 	}
-	// 旧库补列
-	for _, c := range [][3]string{
-		{"examples", "match", "TEXT NOT NULL DEFAULT ''"},
-		{"items", "again_today", "INTEGER NOT NULL DEFAULT 0"},
-		{"items", "remain_today", "INTEGER NOT NULL DEFAULT 0"},
-		{"review_log", "again_before", "INTEGER NOT NULL DEFAULT 0"},
-		{"review_log", "remain_before", "INTEGER NOT NULL DEFAULT 0"},
-		{"review_log", "again_after", "INTEGER NOT NULL DEFAULT 0"},
-		{"review_log", "remain_after", "INTEGER NOT NULL DEFAULT 0"},
-	} {
-		var n int
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?`, c[0], c[1]).Scan(&n)
-		if n == 0 {
-			if _, err := s.db.Exec(`ALTER TABLE ` + c[0] + ` ADD COLUMN ` + c[1] + ` ` + c[2]); err != nil {
-				return fmt.Errorf("migrate %s.%s: %w", c[0], c[1], err)
-			}
-		}
-	}
+	// 没有设置记录时写入默认设置
 	raw, _ := json.Marshal(DefaultSettings())
 	if _, err := s.db.Exec(`INSERT OR IGNORE INTO meta(key, value) VALUES ('settings', ?)`, string(raw)); err != nil {
-		return fmt.Errorf("migrate settings: %w", err)
+		return fmt.Errorf("init settings: %w", err)
 	}
 	return nil
 }

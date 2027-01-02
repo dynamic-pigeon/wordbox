@@ -1,0 +1,14 @@
+.git
+.gitignore
+.idea
+.vscode
+.pi
+.agents
+data
+*.db
+*.db-*
+wordbox
+wordbox.exe
+web/node_modules
+web/.vite
+internal/web/dist

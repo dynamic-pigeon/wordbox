@@ -18,6 +18,9 @@ export interface Sentence {
   created_at: string
 }
 
+/** 学习卡片上显示的例句：服务端从该词全部例句里随机挑的一句 */
+export type ShownExample = Sentence & { match?: string }
+
 export interface Example {
   id: number
   item_id: number
@@ -114,8 +117,6 @@ export interface Dashboard {
   new_today: number
   new_learned_today: number
   done_today: number
-  correct_today: number
-  retention_7: number
   streak: number
   reviewed_today: boolean
   queue: number
@@ -161,7 +162,6 @@ export interface Stats {
   young: number
   avg_ease: number
   total_reviews: number
-  retention_30: number
   grades_30: Record<string, number>
   daily_grades: DayGrades[]
   ease_histogram: number[]
@@ -177,11 +177,15 @@ export interface ItemInput {
   ipa?: string
   note?: string
   tags?: string
+  /** 表达在这句里的实际形式（表达本身在句中找不到时才需要） */
+  match?: string
+  /** 跳过该条的取自原句校验 */
+  force?: boolean
 }
 
+/** POST /api/items 的请求体：一句一个对象，items 只从该句提取 */
 export interface Payload {
-  sentence?: { text: string; translation?: string; source?: string }
-  items: ItemInput[]
+  sentences: { text?: string; translation?: string; source?: string; items: ItemInput[] }[]
 }
 
 export interface PrefNote {

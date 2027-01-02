@@ -1,22 +1,47 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
+import { api } from './api'
 import { parsePath, useHashRoute, useToast } from './hooks'
 import { Nav } from './components/Nav'
+import { Spinner } from './components/Bits'
 import { Home } from './pages/Home'
 import { Study } from './pages/Study'
 import { Library } from './pages/Library'
 import { Stats } from './pages/Stats'
 import { Settings } from './pages/Settings'
+import { Login } from './pages/Login'
 
 export default function App() {
+  // null = 还在确认登录状态
+  const [authed, setAuthed] = useState<boolean | null>(null)
   const { path, navigate } = useHashRoute()
   const { page, param } = parsePath(path)
   const { items: toasts, dismiss: dismissToast } = useToast()
+
+  // 启动时确认一次；之后任何接口返回 401 都切回登录页（会话过期 / 服务重启）
+  useEffect(() => {
+    api
+      .me()
+      .then(() => setAuthed(true))
+      .catch(() => setAuthed(false))
+    const onUnauthorized = () => setAuthed(false)
+    window.addEventListener('wordbox:unauthorized', onUnauthorized)
+    return () => window.removeEventListener('wordbox:unauthorized', onUnauthorized)
+  }, [])
 
   // 让锚点变化时把焦点归还给页面，保证快捷键可用
   useEffect(() => {
     if (!(document.activeElement instanceof HTMLElement)) return
     if (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA') document.activeElement.blur()
   }, [path])
+
+  if (authed === null) {
+    return (
+      <div className="app view-loading">
+        <Spinner />
+      </div>
+    )
+  }
+  if (!authed) return <Login onLogin={() => setAuthed(true)} />
 
   return (
     <div className={`app view-${page}`}>

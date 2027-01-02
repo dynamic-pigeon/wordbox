@@ -518,7 +518,8 @@ h3 {
   place-items: center;
 }
 
-.ring svg {
+/* 只管圆环自己的进度圈，别把 .ring-content 里的图标也绝对定位了 */
+.ring > svg {
   position: absolute;
   inset: 0;
 }
@@ -581,7 +582,7 @@ h3 {
 
 .tiles {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 16px;
   margin-bottom: 20px;
 }
@@ -1212,6 +1213,11 @@ h3 {
 .study-done {
   text-align: center;
   padding: 32px 0;
+}
+
+/* 圆环是块级盒子，text-align 居中不了它 */
+.study-done .ring {
+  margin: 0 auto;
 }
 
 .study-done h1 {
@@ -1927,4 +1933,56 @@ textarea.input {
 .study-card.is-new {
   border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+/* ---------- 登录 ---------- */
+
+.view-loading {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+}
+
+.login {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.login-card {
+  width: 100%;
+  max-width: 360px;
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  padding: 36px 32px 32px;
+}
+
+.login-brand {
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  text-align: center;
+}
+
+.login-sub {
+  margin: 6px 0 26px;
+  text-align: center;
+  color: var(--text-2);
+  font-size: 14px;
+}
+
+.login-err {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+  color: var(--red);
+  font-size: 14px;
+}
+
+.login-btn {
+  width: 100%;
+  margin-top: 6px;
 }

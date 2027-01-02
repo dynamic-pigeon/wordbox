@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
 import type { Dashboard, Item } from '../types'
-import { fmtDateCN, pct } from '../utils'
+import { fmtDateCN } from '../utils'
 import { Empty, ItemRow, Spinner, Tile } from '../components/Bits'
 import { ForecastChart } from '../components/Charts'
 import { Heatmap } from '../components/Heatmap'
@@ -41,7 +41,7 @@ export function Home({ navigate }: { navigate: (p: string) => void }) {
     : d.total === 0
       ? '让 AI 翻译时顺手记词，按遗忘曲线复习。'
       : d.streak > 0
-        ? `已连续 ${d.streak} 天 · 正确率 ${pct(d.retention_7)}`
+        ? `已连续打卡 ${d.streak} 天`
         : ''
   const latest = data.latest ?? []
 
@@ -84,7 +84,6 @@ export function Home({ navigate }: { navigate: (p: string) => void }) {
         <Tile label="待复习" value={d.due_today} sub="今天到期" accent={d.due_today > 0} />
         <Tile label="新词" value={d.new_today} sub={`还有 ${d.new} 个未学`} />
         <Tile label="连续打卡" value={d.streak} unit="天" sub={d.reviewed_today ? '今天已完成' : '今天还没复习'} />
-        <Tile label="正确率" value={pct(d.retention_7)} sub="近 7 天" />
       </section>
 
       <section className="grid-2">

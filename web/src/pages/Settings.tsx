@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, exportUrl } from '../api'
+import { api, exportUrl, UNAUTHORIZED_EVENT } from '../api'
 import type { ItemType, Preferences, SchedConfig, Settings as SettingsT } from '../types'
 import { downloadUrl, fmtTime, setSpeakNoticePref, speakNoticeEnabled, toast } from '../utils'
 import { Empty, Keys, Spinner, TypeBadge } from '../components/Bits'
@@ -20,6 +20,8 @@ const schedFields: { key: keyof SchedConfig; label: string; desc: string; step: 
 export function Settings() {
   const [st, setSt] = useState<SettingsT | null>(null)
   const [db, setDb] = useState('')
+  const [dataDir, setDataDir] = useState('')
+  const [me, setMe] = useState('')
   const [err, setErr] = useState('')
   const [saving, setSaving] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -48,10 +50,12 @@ export function Settings() {
   const [speakNotice, setSpeakNotice] = useState(speakNoticeEnabled)
 
   useEffect(() => {
-    Promise.all([api.get<SettingsT>('/api/settings'), api.get<{ db: string }>('/api/health'), api.get<Preferences>('/api/prefs')])
-      .then(([s, h, p]) => {
+    Promise.all([api.get<SettingsT>('/api/settings'), api.me(), api.get<Preferences>('/api/prefs')])
+      .then(([s, m, p]) => {
         setSt(s)
-        setDb(h.db)
+        setDb(m.db)
+        setDataDir(m.data_dir)
+        setMe(m.username)
         setPrefs(p)
         setPrefsSaved(p)
       })
@@ -105,15 +109,20 @@ export function Settings() {
     if (!manual.expression.trim()) return
     try {
       await api.post('/api/items', {
-        sentence: manual.sentence.trim() ? { text: manual.sentence.trim(), translation: manual.translation.trim() } : undefined,
-        items: [
+        sentences: [
           {
-            type: manual.type,
-            expression: manual.expression.trim(),
-            meaning: manual.meaning.trim(),
-            ipa: manual.ipa.trim() || undefined,
-            note: manual.note.trim() || undefined,
-            tags: manual.tags.trim() || undefined,
+            text: manual.sentence.trim(),
+            translation: manual.translation.trim() || undefined,
+            items: [
+              {
+                type: manual.type,
+                expression: manual.expression.trim(),
+                meaning: manual.meaning.trim(),
+                ipa: manual.ipa.trim() || undefined,
+                note: manual.note.trim() || undefined,
+                tags: manual.tags.trim() || undefined,
+              },
+            ],
           },
         ],
       })
@@ -261,8 +270,28 @@ export function Settings() {
         </div>
         <div className="kv-list">
           <div className="kv">
+            <span>数据目录</span>
+            <code>{dataDir}</code>
+          </div>
+          <div className="kv">
             <span>数据库</span>
             <code>{db}</code>
+          </div>
+          <div className="kv">
+            <span>账户</span>
+            <span>
+              {me ? `已登录为 ${me}` : ''}
+              <button
+                className="btn btn-sm"
+                type="button"
+                style={{ marginLeft: 10 }}
+                onClick={() => {
+                  api.logout().finally(() => window.dispatchEvent(new Event(UNAUTHORIZED_EVENT)))
+                }}
+              >
+                退出登录
+              </button>
+            </span>
           </div>
         </div>
         <div className="hstack wrap" style={{ marginTop: 16 }}>

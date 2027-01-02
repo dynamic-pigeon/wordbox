@@ -136,6 +136,178 @@ func (s *Store) AddPrefNote(text string) (Preferences, error) {
 	return s.SavePreferences(p)
 }
 
+// PrefPatch 一次偏好更新里要改的字段。指针 / 列片为 nil 表示不改；列表字段给空切片表示清空。
+//   - Focus / Topics / Avoid / Languages：覆盖整个列表
+//   - AddFocus / AddTopic / RemoveTopic / AddAvoid：在现有列表上追加 / 移除
+//   - Note：追加一条备注
+//   - 其余为单项覆盖
+//
+// AI 每次只传用户明确表达过的那一两个字段，不要整份覆盖。
+type PrefPatch struct {
+	Onboarded      *bool      `json:"onboarded"`
+	AutoRecord     *bool      `json:"auto_record"`
+	Difficulty     *string    `json:"difficulty"`
+	Goal           *string    `json:"goal"`
+	MaxPerSentence *int       `json:"max_per_sentence"`
+	Focus          []string   `json:"focus"`
+	AddFocus       []string   `json:"add_focus"`
+	Topics         []string   `json:"topics"`
+	AddTopic       []string   `json:"add_topic"`
+	RemoveTopic    []string   `json:"remove_topic"`
+	Avoid          []string   `json:"avoid"`
+	AddAvoid       []string   `json:"add_avoid"`
+	Languages      []string   `json:"languages"`
+	Note           string     `json:"note"`
+	Notes          []PrefNote `json:"notes"` // 覆盖整个备注列表（Web 设置页用）
+}
+
+// ApplyPrefPatch 把补丁套到偏好上，返回实际发生变化的字段名。
+func ApplyPrefPatch(p *Preferences, patch *PrefPatch, now time.Time) []string {
+	changed := []string{}
+	set := func(name string, did bool) {
+		if did {
+			changed = append(changed, name)
+		}
+	}
+	if patch.Onboarded != nil {
+		set("onboarded", p.Onboarded != *patch.Onboarded)
+		p.Onboarded = *patch.Onboarded
+	}
+	if patch.AutoRecord != nil {
+		set("auto_record", p.AutoRecord != *patch.AutoRecord)
+		p.AutoRecord = *patch.AutoRecord
+	}
+	if patch.Difficulty != nil {
+		v := strings.TrimSpace(*patch.Difficulty)
+		if v != "" {
+			set("difficulty", p.Difficulty != v)
+			p.Difficulty = v
+		}
+	}
+	if patch.Goal != nil {
+		v := strings.TrimSpace(*patch.Goal)
+		set("goal", p.Goal != v)
+		p.Goal = v
+	}
+	if patch.MaxPerSentence != nil && *patch.MaxPerSentence > 0 {
+		set("max_per_sentence", p.MaxPerSentence != *patch.MaxPerSentence)
+		p.MaxPerSentence = *patch.MaxPerSentence
+	}
+	if patch.Focus != nil {
+		set("focus", !sameList(p.Focus, patch.Focus))
+		p.Focus = cleanList(patch.Focus, true)
+	}
+	if len(patch.AddFocus) > 0 {
+		p.Focus = appendUnique(p.Focus, patch.AddFocus, true)
+		changed = append(changed, "focus")
+	}
+	if patch.Topics != nil {
+		set("topics", !sameList(p.Topics, patch.Topics))
+		p.Topics = cleanList(patch.Topics, false)
+	}
+	if len(patch.AddTopic) > 0 {
+		p.Topics = appendUnique(p.Topics, patch.AddTopic, false)
+		changed = append(changed, "topics")
+	}
+	if len(patch.RemoveTopic) > 0 {
+		kept := make([]string, 0, len(p.Topics))
+		for _, t := range p.Topics {
+			if !containsFold(patch.RemoveTopic, t) {
+				kept = append(kept, t)
+			}
+		}
+		set("topics", len(kept) != len(p.Topics))
+		p.Topics = kept
+	}
+	if patch.Avoid != nil {
+		set("avoid", !sameList(p.Avoid, patch.Avoid))
+		p.Avoid = cleanList(patch.Avoid, false)
+	}
+	if len(patch.AddAvoid) > 0 {
+		p.Avoid = appendUnique(p.Avoid, patch.AddAvoid, false)
+		changed = append(changed, "avoid")
+	}
+	if patch.Languages != nil {
+		set("languages", !sameList(p.Languages, patch.Languages))
+		p.Languages = cleanList(patch.Languages, true)
+	}
+	if patch.Notes != nil {
+		set("notes", true)
+		p.Notes = patch.Notes
+	}
+	if text := strings.TrimSpace(patch.Note); text != "" {
+		dup := false
+		for _, n := range p.Notes {
+			if n.Text == text {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			p.Notes = append(p.Notes, PrefNote{At: now.Format("2006-01-02 15:04"), Text: text})
+			if len(p.Notes) > 200 {
+				p.Notes = p.Notes[len(p.Notes)-200:]
+			}
+			changed = append(changed, "note")
+		}
+	}
+	return changed
+}
+
+func sameList(a, b []string) bool {
+	a, b = cleanList(a, false), cleanList(b, false)
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// appendUnique 把 add 里的元素追加到 list 末尾（忽略大小写地判重，并按 lower 归一化）。
+func appendUnique(list, add []string, lower bool) []string {
+	seen := map[string]bool{}
+	for _, s := range list {
+		seen[strings.ToLower(strings.TrimSpace(s))] = true
+	}
+	out := append([]string{}, list...)
+	for _, s := range cleanList(add, lower) {
+		k := strings.ToLower(s)
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func containsFold(list []string, s string) bool {
+	for _, v := range list {
+		if strings.EqualFold(strings.TrimSpace(v), strings.TrimSpace(s)) {
+			return true
+		}
+	}
+	return false
+}
+
+// PatchPreferences 读取当前偏好、套用补丁并保存；没有字段变化时不写库。
+// 返回保存后的偏好与变化的字段名。
+func (s *Store) PatchPreferences(patch PrefPatch) (Preferences, []string, error) {
+	p, err := s.GetPreferences()
+	if err != nil {
+		return p, nil, err
+	}
+	changed := ApplyPrefPatch(&p, &patch, s.now())
+	if len(changed) == 0 {
+		return p, changed, nil
+	}
+	saved, err := s.SavePreferences(p)
+	return saved, changed, err
+}
+
 // MasteredPlaceholder 是自动创建的"已掌握"词条的占位释义，合并时会被真实释义覆盖。
 const MasteredPlaceholder = "（已掌握：用户表示早已熟悉）"
 

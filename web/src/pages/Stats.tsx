@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
 import type { Stats as StatsT } from '../types'
-import { pct, TYPE_LABEL } from '../utils'
+import { TYPE_LABEL } from '../utils'
 import { Empty, ItemRow, Spinner, Tile } from '../components/Bits'
 import { ForecastChart, StackedBars } from '../components/Charts'
 import { Heatmap } from '../components/Heatmap'
@@ -35,7 +35,6 @@ export function Stats({ navigate }: { navigate: (p: string) => void }) {
       <section className="tiles">
         <Tile label="词条总数" value={d.total} sub={`学习中 ${d.learning} · 已掌握 ${d.mastered}`} />
         <Tile label="成熟词条" value={s.mature} sub="间隔 ≥ 21 天" accent />
-        <Tile label="近 30 天正确率" value={pct(s.retention_30)} sub={`${s.total_reviews} 次复习`} />
         <Tile label="平均 EF" value={s.avg_ease.toFixed(2)} sub="难度因子，越高越容易" />
       </section>
 

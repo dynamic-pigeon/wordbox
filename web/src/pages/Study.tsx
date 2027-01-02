@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
-import type { Grade, Item, SchedConfig, Session, SessionItem } from '../types'
+import type { Grade, Item, SchedConfig, Session, SessionItem, ShownExample } from '../types'
 import { speak, strength } from '../utils'
 import { Empty, Highlight, Keys, SpeakButton, TypeBadge } from '../components/Bits'
 import { Icon } from '../components/Icon'
@@ -15,6 +15,8 @@ interface UndoEntry {
   counted: boolean
   /** 这次评价后词被重新排进队列 */
   again: boolean
+  /** 这次是这个词今天第一次出现：计入认识 / 模糊 / 不认识（再练时的重复按键不算） */
+  first: boolean
   /** 标记已掌握：撤销时把词放回队列 */
   mastered?: { item: SessionItem }
   persisted?: boolean
@@ -121,7 +123,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
       setDone(s.done ?? 0)
       setUndo(
         s.last_log
-          ? [{ logId: s.last_log.id, grade: s.last_log.grade, itemId: s.last_log.item_id, counted: false, again: false, persisted: true }]
+          ? [{ logId: s.last_log.id, grade: s.last_log.grade, itemId: s.last_log.item_id, counted: false, again: false, first: false, persisted: true }]
           : [],
       )
     } catch (e) {
@@ -159,7 +161,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
       if (!current || phase !== 'answer' || busy) return
       setBusy(true)
       try {
-        const res = await api.post<{ item: Item; log_id: number; again: boolean; preview: SessionItem['preview'] }>('/api/review', {
+        const res = await api.post<{ item: Item; log_id: number; again: boolean; preview: SessionItem['preview']; example?: ShownExample | null }>('/api/review', {
           item_id: current.id,
           grade: g,
         })
@@ -167,12 +169,20 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
         const pos = idxRef.current + 1 + requeueGap(g, current, res.item, sched)
         setQueue((q) => {
           const nq = q.slice()
-          if (again) nq.splice(Math.min(pos, nq.length), 0, { ...current, ...res.item, preview: res.preview, kind: 'review', first: false })
+          if (again) {
+            // 再练时用服务端新抽的那句例句
+            const retry: SessionItem = { ...current, ...res.item, preview: res.preview, kind: 'review', first: false }
+            if (res.example) {
+              retry.sentence = res.example
+              retry.sentence_match = res.example.match
+            }
+            nq.splice(Math.min(pos, nq.length), 0, retry)
+          }
           return avoidImmediateRepeat(nq, idxRef.current + 1, current.id)
         })
         if (!again) setDone((d) => d + 1)
-        setUndo((u) => [...u, { logId: res.log_id, grade: g, itemId: current.id, counted: !again, again }])
-        setCounts((c) => ({ ...c, [g]: c[g] + 1 }))
+        setUndo((u) => [...u, { logId: res.log_id, grade: g, itemId: current.id, counted: !again, again, first: current.first }])
+        if (current.first) setCounts((c) => ({ ...c, [g]: c[g] + 1 }))
         setPhase('ask')
         setIdx((i) => i + 1)
       } catch (e) {
@@ -191,7 +201,9 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
       const res = await api.post<{ item: Item; log_id: number }>(`/api/items/${current.id}/status`, { status: 'mastered', from_study: true })
       setQueue((q) => q.filter((it) => it.id !== current.id))
       setDone((d) => d + 1)
-      if (res.log_id) setUndo((u) => [...u, { logId: res.log_id, grade: 'know', itemId: current.id, counted: true, again: false, mastered: { item: current } }])
+      // 「太熟了」也算一次认识；服务端的 MasterFromStudy 会记一条 know 日志，重新打开后计数一致
+      if (current.first) setCounts((c) => ({ ...c, know: c.know + 1 }))
+      if (res.log_id) setUndo((u) => [...u, { logId: res.log_id, grade: 'know', itemId: current.id, counted: true, again: false, first: current.first, mastered: { item: current } }])
       setPhase('ask')
     } catch (e) {
       setErr((e as Error).message)
@@ -223,7 +235,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
       })
       if (last.counted) setDone((d) => Math.max(0, d - 1))
       setUndo((u) => u.slice(0, -1))
-      if (!last.persisted) setCounts((c) => ({ ...c, [last.grade]: Math.max(0, c[last.grade] - 1) }))
+      if (!last.persisted && last.first) setCounts((c) => ({ ...c, [last.grade]: Math.max(0, c[last.grade] - 1) }))
       setIdx((i) => i - 1)
       setPhase('answer')
     } catch (e) {
@@ -382,7 +394,7 @@ export function Study({ navigate }: { navigate: (p: string) => void }) {
             ))}
           </div>
           <div className="study-foot">
-            <span className="study-stats" title="今天的累计">
+            <span className="study-stats" title="今天每个词只算第一次评价">
               <b className="g-k">{counts.know}</b> 认识 · <b className="g-f">{counts.fuzzy}</b> 模糊 · <b className="g-u">{counts.unknown}</b> 不认识
             </span>
             <button className="btn btn-link small" onClick={() => void masterCurrent()} disabled={busy} type="button">

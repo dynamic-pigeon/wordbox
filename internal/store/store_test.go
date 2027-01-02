@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"math"
 	"path/filepath"
 	"testing"
 
@@ -159,9 +158,9 @@ func TestReviewFlowAndUndo(t *testing.T) {
 		t.Fatalf("got %+v", it)
 	}
 
-	// 重新打开：进度与计数来自数据库，最近一次评价可撤销
+	// 重新打开：进度与计数来自数据库，最近一次评价可撤销；三档计数只算每个词今天第一次的评价
 	sess, _ = s.Session(DefaultSettings(), today)
-	if sess.Done != 1 || sess.Grades["unknown"] != 1 || sess.Grades["know"] != 2 || sess.Grades["fuzzy"] != 0 {
+	if sess.Done != 1 || sess.Grades["unknown"] != 1 || sess.Grades["know"] != 0 || sess.Grades["fuzzy"] != 0 {
 		t.Fatalf("session progress not persisted: done=%d grades=%+v", sess.Done, sess.Grades)
 	}
 	if sess.LastLog == nil || sess.LastLog.Grade != sched.GradeKnow || sess.LastLog.ItemID != id {
@@ -173,11 +172,8 @@ func TestReviewFlowAndUndo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Total != 4 || d.DoneToday != 1 || d.CorrectToday != 2 || d.ReviewedToday != true || d.Streak != 1 || d.Queue != 3 {
+	if d.Total != 4 || d.DoneToday != 1 || d.ReviewedToday != true || d.Streak != 1 || d.Queue != 3 {
 		t.Fatalf("dashboard = %+v", d)
-	}
-	if math.Abs(d.Retention7-2.0/3) > 1e-9 {
-		t.Fatalf("retention = %v", d.Retention7)
 	}
 	if len(d.Forecast) != 30 || len(d.Daily) != 84 {
 		t.Fatalf("forecast/daily length wrong")
@@ -604,5 +600,40 @@ func TestSessionOriginIntervalAndSched(t *testing.T) {
 	}
 	if sess.Sched.RelearnSteps != 2 || sess.Sched.FuzzyFactor != 0.5 {
 		t.Fatalf("sched should be returned normalized: %+v", sess.Sched)
+	}
+}
+
+// 学习卡片显示的例句由服务端从该词全部例句里随机挑；再练时 POST /api/review 也会再抽一句。
+func TestSessionPicksRandomExample(t *testing.T) {
+	s := openTest(t)
+	defer s.Close()
+	cfg := sched.DefaultConfig()
+	p := Payload{Sentences: []SentencePack{
+		{Text: "He ended up paying the bill.", Items: []ItemInput{{Expression: "end up"}}},
+		{Text: "We ended up staying home.", Items: []ItemInput{{Expression: "end up"}}},
+	}}
+	if _, err := s.AddPayload(p, cfg); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]int{}
+	for i := 0; i < 40; i++ {
+		sess, err := s.Session(DefaultSettings(), s.Today())
+		if err != nil || len(sess.Items) != 1 || sess.Items[0].Sentence == nil {
+			t.Fatalf("session = %+v %v", sess, err)
+		}
+		seen[sess.Items[0].Sentence.Text]++
+	}
+	if len(seen) != 2 {
+		t.Fatalf("both examples should come up over 40 draws: %v", seen)
+	}
+	ex, err := s.RandomExample(1)
+	if err != nil || ex == nil || (ex.Text != "He ended up paying the bill." && ex.Text != "We ended up staying home.") {
+		t.Fatalf("RandomExample = %+v %v", ex, err)
+	}
+	if ex, err := s.RandomExample(999); err != nil || ex != nil {
+		t.Fatalf("item without examples should give nil: %+v %v", ex, err)
+	}
+	if sess, _ := s.Session(DefaultSettings(), s.Today()); sess.Items[0].Examples != nil {
+		t.Fatalf("session should not ship every example, only the pick: %+v", sess.Items[0].Examples)
 	}
 }

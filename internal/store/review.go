@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"time"
@@ -65,7 +66,10 @@ func (s *Store) Session(st Settings, today string) (*Session, error) {
 		return nil, err
 	}
 	var err error
-	if sess.Grades, err = groupBy(s.db, `SELECT grade, COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)=? GROUP BY grade`, today); err != nil {
+	// 认识 / 模糊 / 不认识按"每个词今天第一次评价"计数，再练时的重复按键不算
+	if sess.Grades, err = groupBy(s.db, `SELECT r.grade, COUNT(*) FROM review_log r
+		WHERE substr(r.reviewed_at,1,10)=? AND r.id IN (SELECT MIN(id) FROM review_log WHERE substr(reviewed_at,1,10)=? GROUP BY item_id)
+		GROUP BY r.grade`, today, today); err != nil {
 		return nil, err
 	}
 	for _, g := range []string{"know", "fuzzy", "unknown"} {
@@ -138,7 +142,58 @@ func (s *Store) Session(st Settings, today string) (*Session, error) {
 			sess.Items = append(sess.Items, SessionItem{Item: it, Kind: "new", First: true, Preview: PreviewFor(cfg, it, now, today), OriginInterval: originOf(it)})
 		}
 	}
+	// 每个词从全部例句里随机挑一句显示；没有例句记录的保留主例句
+	ids := make([]int64, len(sess.Items))
+	for i, si := range sess.Items {
+		ids[i] = si.ID
+	}
+	picks, err := s.pickExamples(ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range sess.Items {
+		if ex, ok := picks[sess.Items[i].ID]; ok {
+			sess.Items[i].Sentence = &ex.Sentence
+			sess.Items[i].SentenceMatch = ex.Match
+		}
+	}
 	return sess, nil
+}
+
+// ShownExample 学习卡片上显示的那句例句：服务端从这个词的全部例句里随机挑的一句。
+type ShownExample struct {
+	Sentence
+	Match string `json:"match,omitempty"`
+}
+
+// pickExamples 为每个词从它的全部例句里随机挑一句；没有例句的词不在结果里（调用方保留主例句）。
+func (s *Store) pickExamples(ids []int64) (map[int64]ShownExample, error) {
+	exs, err := s.examples(ids)
+	if err != nil {
+		return nil, err
+	}
+	byItem := map[int64][]Example{}
+	for _, e := range exs {
+		byItem[e.ItemID] = append(byItem[e.ItemID], e)
+	}
+	out := map[int64]ShownExample{}
+	for id, list := range byItem {
+		e := list[rand.IntN(len(list))]
+		out[id] = ShownExample{Sentence: Sentence{ID: e.SentenceID, Text: e.Text, Translation: e.Translation, Source: e.Source}, Match: e.Match}
+	}
+	return out, nil
+}
+
+// RandomExample 再练时再抽一句，换个语境再考。没有例句返回 nil。
+func (s *Store) RandomExample(itemID int64) (*ShownExample, error) {
+	picks, err := s.pickExamples([]int64{itemID})
+	if err != nil {
+		return nil, err
+	}
+	if ex, ok := picks[itemID]; ok {
+		return &ex, nil
+	}
+	return nil, nil
 }
 
 // originIntervals 今天已答过的词在第一答之前的长期间隔（interval_before）。
@@ -445,8 +500,6 @@ type Dashboard struct {
 	NewToday        int        `json:"new_today"`
 	NewLearnedToday int        `json:"new_learned_today"`
 	DoneToday       int        `json:"done_today"`
-	CorrectToday    int        `json:"correct_today"`
-	Retention7      float64    `json:"retention_7"`
 	Streak          int        `json:"streak"`
 	ReviewedToday   bool       `json:"reviewed_today"`
 	Queue           int        `json:"queue"`
@@ -484,8 +537,7 @@ func (s *Store) Dashboard(st Settings, today string) (*Dashboard, error) {
 		!q(&d.DueToday, `SELECT COUNT(*) FROM items WHERE status='learning' AND due<>'' AND due<=?`, today) ||
 		!q(&d.NewLearnedToday, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)=? AND status_before='new'`, today) ||
 		!q(&d.DoneToday, `SELECT COUNT(DISTINCT item_id) FROM review_log WHERE substr(reviewed_at,1,10)=?
-			AND item_id NOT IN (SELECT id FROM items WHERE again_today=1)`, today) ||
-		!q(&d.CorrectToday, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)=? AND grade IN ('know','fuzzy')`, today) {
+			AND item_id NOT IN (SELECT id FROM items WHERE again_today=1)`, today) {
 		return nil, fmt.Errorf("dashboard: 查询失败")
 	}
 	d.NewToday = max(0, st.DailyNew-d.NewLearnedToday)
@@ -497,15 +549,6 @@ func (s *Store) Dashboard(st Settings, today string) (*Dashboard, error) {
 	if st.DailyTotal > 0 {
 		d.LeftToday = max(0, st.DailyTotal-len(reviewed))
 	}
-	var t7, c7 int
-	if !q(&t7, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)>=?`, AddDays(today, -6)) ||
-		!q(&c7, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)>=? AND grade IN ('know','fuzzy')`, AddDays(today, -6)) {
-		return nil, fmt.Errorf("dashboard: 查询失败")
-	}
-	if t7 > 0 {
-		d.Retention7 = float64(c7) / float64(t7)
-	}
-
 	rows, err := s.db.Query(`SELECT substr(reviewed_at,1,10) d, COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)>=? GROUP BY d`, AddDays(today, -90))
 	if err != nil {
 		return nil, err
@@ -573,7 +616,6 @@ type Stats struct {
 	Young             int            `json:"young"`
 	AvgEase           float64        `json:"avg_ease"`
 	TotalReviews      int            `json:"total_reviews"`
-	Retention30       float64        `json:"retention_30"`
 	Grades30          map[string]int `json:"grades_30"`
 	DailyGrades       []DayGrades    `json:"daily_grades"`
 	EaseHistogram     []int          `json:"ease_histogram"`     // <1.6, <2.0, <2.4, <2.8, ≥2.8
@@ -631,16 +673,6 @@ func (s *Store) Stats(st Settings, today string) (*Stats, error) {
 	out.AvgEase = ae.Float64
 	if err := s.count(&out.TotalReviews, `SELECT COUNT(*) FROM review_log`); err != nil {
 		return nil, err
-	}
-	var t30, c30 int
-	if err := s.count(&t30, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)>=?`, AddDays(today, -29)); err != nil {
-		return nil, err
-	}
-	if err := s.count(&c30, `SELECT COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)>=? AND grade IN ('know','fuzzy')`, AddDays(today, -29)); err != nil {
-		return nil, err
-	}
-	if t30 > 0 {
-		out.Retention30 = float64(c30) / float64(t30)
 	}
 	rows, err := s.db.Query(`SELECT substr(reviewed_at,1,10) d, grade, COUNT(*) FROM review_log WHERE substr(reviewed_at,1,10)>=? GROUP BY d, grade`, AddDays(today, -27))
 	if err != nil {

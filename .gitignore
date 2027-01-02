@@ -1,8 +1,9 @@
 # 二进制与本地数据
 /wordbox
 /wordbox.exe*
+/data/
 
-# 安装到工作区的 skill（含绝对路径，由 `wordbox skill install` 生成）
+# 安装到工作区的 skill（含 token，由 `wordbox skill install` 生成）
 /.agents/
 *.db
 *.db-wal
